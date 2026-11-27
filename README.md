@@ -33,6 +33,12 @@ A measured 38.5-second enhance took about 6 minutes on T4 and 1.2 minutes on L4,
 
 See [test cases](demos/TEST_CASES.md) and [detailed results and limits](backend/reports/77-STATUS_DETAIL_2026-11-20.md).
 
+## Recovery paths (experimental branch)
+
+- **Delivery:** on failed transcript or speaker QA, emotion edits can retry with the original speech and generated pitch movement (`stylefix.py`). Four representative failures and five delivery regression cases passed automatic QA on Dec 3 (L4). QA does not establish whether the requested emotion sounds right.
+- **Localized transcript edits:** use a verified window and keep the output frame-exact. Single-word replace tries the verbatim template first; a different seed and bounded wider splice can help when a patch cannot fit. Dec 4 L4, same representative clean-speech set: replace 2/6, insert 0/2, delete 0/1 passed automatic QA. These are not the original reported clips. Context readback remains off.
+- **Experimental whole-line remix:** `AUK_CATEGORIES=remix` in `benchmark/staging_regression.py` compares whole-line regeneration on clean speech with the same output over a separate, time-aligned synthetic background. It checks the edited transcript and speaker before and after mixing. `AUK_REMIX_FIT_SPEECH=1` optionally fits small speech-length overruns without trimming the tail or changing the background; this slightly changes the speech pace and pitch. It does not extract stems from a mixed recording, promise word-level timing, change the default worker, or replace listening review.
+
 ## Notes
 
 This is a voice-editing prototype, not a general music/SFX editor or a production-ready service. Automatic checks and retries do not replace listening review. Quiet-source edits, whole-sentence voice preservation and broader reliability remain unresolved.
