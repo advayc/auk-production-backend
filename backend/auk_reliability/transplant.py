@@ -295,7 +295,8 @@ def localized_transplant(source: Path, generation: Path, transcriber, start: flo
                          crossfade_ms: int = DEFAULT_CROSSFADE_MS,
                          allow_borrowed_room: bool = False,
                          measured_span: list | None = None,
-                         reviewed_span: dict | None = None) -> dict:
+                         reviewed_span: dict | None = None,
+                         auto_widen_seconds: float = 0.0) -> dict:
     """Localized edit with a full-context donor.
 
     The generation is produced from the WHOLE clip (speaker context intact);
@@ -309,7 +310,13 @@ def localized_transplant(source: Path, generation: Path, transcriber, start: flo
     strictly inside [start, end] so everything outside the interval remains
     the original PCM, byte-exact and unmoved. A patch that cannot fit fails
     closed ('transplant_duration_mismatch'): a longer localized edit needs a
-    wider verified interval or whole_clip scope. Fails closed when the
+    wider verified interval or whole_clip scope. When auto_widen_seconds > 0
+    (owner-approved bounded auto-widen), the fit is retried with the interval
+    grown outward in 0.25 s steps up to that cap per side before failing
+    closed: the cut still never crosses a neighbor word (ASR bounds remain the
+    hard guard), only room tone outside the requested interval is regenerated,
+    duration stays frame-exact, and the effective interval is reported. Fails
+    closed when the
     generation's ASR transcript is
     not already an exact match for the edited text (the unchanged QA gate
     requires that anyway) or the diff is degenerate."""
@@ -351,6 +358,7 @@ def localized_transplant(source: Path, generation: Path, transcriber, start: flo
         raise EditorError('transplant_span_ambiguous', 'Verified interval is outside the recording.')
     changed_source = source_tokens[prefix:len(source_tokens) - suffix]
     crossfade = int(SAMPLE_RATE * crossfade_ms / 1000)
+    widen_note = None
     if changed_source:
         # The verified interval authorizes the edit region; the cut is
         # narrowed to the changed words inside it so unchanged
@@ -464,6 +472,7 @@ def localized_transplant(source: Path, generation: Path, transcriber, start: flo
             # candidate still faces the unchanged full QA gate. The smallest
             # fitting span wins; anything that cannot fit fails closed.
             fitted = None
+            widen_used = 0.0
             if source_words is None:
                 # Measured-timing mode has no ASR neighbor words, so widening into a
                 # trailing equal word is unavailable. The BASE cut still gets the full
@@ -503,52 +512,80 @@ def localized_transplant(source: Path, generation: Path, transcriber, start: flo
                         fitted = (cut0_b, cut1_b, p0, 0,
                                   [round(p0 / SAMPLE_RATE, 3), round((p0 + cut_frames_b) / SAMPLE_RATE, 3)])
             else:
-                for extra in range(0, suffix + 1):
-                    s1e = s1i + extra
-                    e1 = m - suffix + extra
-                    if s1e > len(source_words) or e1 > m:
-                        break
-                    sw1 = source_words[s1e - 1]
-                    if sw1['end'] > end + 0.05:
-                        break  # span would leave the interval; a longer one only gets worse
-                    w1f_e = int(sw1['end'] * SAMPLE_RATE)
-                    nxt = source_words[s1e]['start'] if s1e < len(source_words) else (min(end, outer_next) if reviewed_span is not None else end)
-                    next_f_e = int(nxt * SAMPLE_RATE)
-                    cut0_e = max(w0f - int(pad_pre * SAMPLE_RATE), lo_f, prev_f)
-                    cut1_e = min(w1f_e + int(pad_post * SAMPLE_RATE), hi_f, next_f_e)
-                    if cut0_e > w0f or cut1_e < w1f_e or cut1_e <= cut0_e:
-                        break
-                    cut_frames_e = cut1_e - cut0_e
-                    dw0e, dw1e = gen_words[prefix], gen_words[e1 - 1]
-                    d0, d1 = int(dw0e['start'] * SAMPLE_RATE), int(dw1e['end'] * SAMPLE_RATE)
-                    word_frames = d1 - d0
-                    if word_frames > cut_frames_e:
-                        grow = word_frames - cut_frames_e
-                        add = min(grow, min(hi_f, next_f_e) - cut1_e)
-                        cut1_e += add; grow -= add
-                        add = min(grow, cut0_e - max(lo_f, prev_f))
-                        cut0_e -= add; grow -= add
+                def _fit_span(eff_lo_f, eff_hi_f, eff_end):
+                    # One fit search at the given effective interval bounds.
+                    # Neighbor-word ASR bounds (prev_f/next_f) remain the hard
+                    # guard: the cut never clips a neighbor word no matter how
+                    # wide the interval is allowed to grow.
+                    for extra in range(0, suffix + 1):
+                        s1e = s1i + extra
+                        e1 = m - suffix + extra
+                        if s1e > len(source_words) or e1 > m:
+                            break
+                        sw1 = source_words[s1e - 1]
+                        if sw1['end'] > eff_end + 0.05:
+                            break  # span would leave the interval; a longer one only gets worse
+                        w1f_e = int(sw1['end'] * SAMPLE_RATE)
+                        nxt = source_words[s1e]['start'] if s1e < len(source_words) else (min(eff_end, outer_next) if reviewed_span is not None else eff_end)
+                        next_f_e = int(nxt * SAMPLE_RATE)
+                        cut0_e = max(w0f - int(pad_pre * SAMPLE_RATE), eff_lo_f, prev_f)
+                        cut1_e = min(w1f_e + int(pad_post * SAMPLE_RATE), eff_hi_f, next_f_e)
+                        if cut0_e > w0f or cut1_e < w1f_e or cut1_e <= cut0_e:
+                            break
                         cut_frames_e = cut1_e - cut0_e
-                        if grow > 0:
-                            continue  # try a longer span
-                    slack = cut_frames_e - word_frames
-                    prev_g_end = int(gen_words[prefix - 1]['end'] * SAMPLE_RATE) if prefix else 0
-                    next_g_start = int(gen_words[e1]['start'] * SAMPLE_RATE) if e1 < m else len(generation_samples)
-                    room_pre = d0 - prev_g_end
-                    room_post = next_g_start - d1
-                    if slack > room_pre + room_post:
-                        continue  # not enough donor room for this span; a longer one may differ
-                    # Distribute slack as room-tone padding around the donor words.
-                    # pad_pre is capped by slack so pad_post never goes negative:
-                    # a negative pad_post would silently clip the donor word tail.
-                    pad_pre_f = min(int(pad_pre * SAMPLE_RATE), room_pre, slack)
-                    if slack - pad_pre_f > room_post:
-                        pad_pre_f = slack - room_post
-                    pad_post_f = slack - pad_pre_f
-                    p0 = d0 - pad_pre_f
-                    fitted = (cut0_e, cut1_e, p0, extra,
-                              [round(p0 / SAMPLE_RATE, 3), round((p0 + cut_frames_e) / SAMPLE_RATE, 3)])
-                    break
+                        dw0e, dw1e = gen_words[prefix], gen_words[e1 - 1]
+                        d0, d1 = int(dw0e['start'] * SAMPLE_RATE), int(dw1e['end'] * SAMPLE_RATE)
+                        word_frames = d1 - d0
+                        if word_frames > cut_frames_e:
+                            grow = word_frames - cut_frames_e
+                            add = min(grow, min(eff_hi_f, next_f_e) - cut1_e)
+                            cut1_e += add; grow -= add
+                            add = min(grow, cut0_e - max(eff_lo_f, prev_f))
+                            cut0_e -= add; grow -= add
+                            cut_frames_e = cut1_e - cut0_e
+                            if grow > 0:
+                                continue  # try a longer span
+                        slack = cut_frames_e - word_frames
+                        prev_g_end = int(gen_words[prefix - 1]['end'] * SAMPLE_RATE) if prefix else 0
+                        next_g_start = int(gen_words[e1]['start'] * SAMPLE_RATE) if e1 < m else len(generation_samples)
+                        room_pre = d0 - prev_g_end
+                        room_post = next_g_start - d1
+                        if slack > room_pre + room_post:
+                            continue  # not enough donor room for this span; a longer one may differ
+                        # Distribute slack as room-tone padding around the donor words.
+                        # pad_pre is capped by slack so pad_post never goes negative:
+                        # a negative pad_post would silently clip the donor word tail.
+                        pad_pre_f = min(int(pad_pre * SAMPLE_RATE), room_pre, slack)
+                        if slack - pad_pre_f > room_post:
+                            pad_pre_f = slack - room_post
+                        pad_post_f = slack - pad_pre_f
+                        p0 = d0 - pad_pre_f
+                        return (cut0_e, cut1_e, p0, extra,
+                                [round(p0 / SAMPLE_RATE, 3), round((p0 + cut_frames_e) / SAMPLE_RATE, 3)])
+                    return None
+                # 2026-12-04 (engineer small-word report; owner approved bounded
+                # auto-widen, 'Fix' reply Dec 4): when the donor cannot fit the
+                # requested interval, retry the SAME fit search with the interval
+                # grown outward in 0.25 s steps up to auto_widen_seconds per side
+                # before failing closed. Only the room tone between the requested
+                # interval and the neighbor words is regenerated; neighbor words
+                # stay protected by their ASR bounds, the text never changes, the
+                # output stays frame-exact, and every candidate faces the unchanged
+                # splice + transcript + speaker QA.
+                widen_tries = [0.0]
+                if auto_widen_seconds > 0:
+                    step = 0.25
+                    whole = int(auto_widen_seconds / step)
+                    widen_tries += [step * i for i in range(1, whole + 1)]
+                    if auto_widen_seconds - whole * step > 1e-9:
+                        widen_tries.append(auto_widen_seconds)
+                for widen in widen_tries:
+                    eff_start = max(start - widen, 0.0)
+                    eff_end = min(end + widen, total / SAMPLE_RATE)
+                    fitted = _fit_span(int(eff_start * SAMPLE_RATE), int(eff_end * SAMPLE_RATE), eff_end)
+                    if fitted is not None:
+                        widen_used = widen
+                        break
             if fitted is None and source_words is None:
                 # Session-measured changed words may have a packed donor with no
                 # adjacent room. Reuse verified low-energy DONOR room only when
@@ -575,8 +612,9 @@ def localized_transplant(source: Path, generation: Path, transcriber, start: flo
                     prefix, suffix, s1i, m, start, end,
                     lo_f, hi_f, prev_f, w0f, pad_pre, pad_post, crossfade)
             if fitted is None:
+                widen_detail = (' Bounded auto-widen up to %.2f s per side was also tried and still could not fit.' % auto_widen_seconds) if auto_widen_seconds > 0 else ''
                 raise EditorError('transplant_duration_mismatch',
-                                  'The donor speech and safe surrounding room cannot fit inside the verified interval without clipping words or changing protected audio. Review a different interval explicitly, try another donor, or choose whole_clip scope; no boundaries were changed.')
+                                  'The donor speech and safe surrounding room cannot fit inside the verified interval without clipping words or changing protected audio.' + widen_detail + ' Review a different interval explicitly, try another donor, or choose whole_clip scope; no boundaries were changed.')
             borrowed = isinstance(fitted, dict)
             room_evidence = {k: fitted[k] for k in ('room_source_seconds', 'room_rms_ratio', 'strict_room_validation', 'room_peak_pcm16') if k in fitted} if borrowed else {}
             if borrowed:
@@ -588,6 +626,12 @@ def localized_transplant(source: Path, generation: Path, transcriber, start: flo
             span_strategy = (('changed_only' if extra_words == 0 else 'changed_plus_trailing_equal_words')
                              + ('_borrowed_room' if borrowed else ''))
             regen_words = ' '.join(source_tokens[len(source_tokens) - suffix:len(source_tokens) - suffix + extra_words])
+            if widen_used > 0:
+                widen_note = {'cap_seconds_per_side': auto_widen_seconds,
+                              'widened_seconds_per_side': widen_used,
+                              'effective_interval_seconds': [round(max(start - widen_used, 0.0), 3),
+                                                             round(min(end + widen_used, total / SAMPLE_RATE), 3)],
+                              'note': 'Owner-approved bounded auto-widen: only room tone outside the requested interval was regenerated; neighbor words stayed protected by their ASR bounds; output duration unchanged; listening review required.'}
         else:
             # Pure localized deletion: the removed words' span is replaced by
             # exactly the same number of frames of the generation's natural
@@ -632,7 +676,16 @@ def localized_transplant(source: Path, generation: Path, transcriber, start: flo
         point = (gap0 + gap1) // 2
         cut0 = point - patch_frames // 2
         cut1 = cut0 + patch_frames
-        lo, hi = int(start * SAMPLE_RATE), int(end * SAMPLE_RATE)
+        req_lo, req_hi = int(start * SAMPLE_RATE), int(end * SAMPLE_RATE)
+        if auto_widen_seconds > 0:
+            # Owner-approved bounded auto-widen (2026-12-04): the interval may
+            # grow up to auto_widen_seconds per side; the gap between the kept
+            # neighbor words (gap0/gap1) remains the hard guard, so only room
+            # tone is ever replaced.
+            lo = int(max(start - auto_widen_seconds, 0.0) * SAMPLE_RATE)
+            hi = int(min(end + auto_widen_seconds, total / SAMPLE_RATE) * SAMPLE_RATE)
+        else:
+            lo, hi = req_lo, req_hi
         if cut0 < lo:
             cut0, cut1 = lo, lo + patch_frames
         if cut1 > hi:
@@ -640,6 +693,12 @@ def localized_transplant(source: Path, generation: Path, transcriber, start: flo
         if cut0 < gap0 or cut1 > gap1 or cut0 < lo or cut1 > hi or hi - lo < patch_frames:
             raise EditorError('transplant_duration_mismatch',
                               'Inserted words do not fit inside the verified interval at fixed duration; widen the interval or use whole_clip scope.')
+        if cut0 < req_lo or cut1 > req_hi:
+            widen_note = {'cap_seconds_per_side': auto_widen_seconds,
+                          'widened_seconds_per_side': round(max(req_lo - cut0, cut1 - req_hi) / SAMPLE_RATE, 3),
+                          'effective_interval_seconds': [round(min(cut0, req_lo) / SAMPLE_RATE, 3),
+                                                         round(max(cut1, req_hi) / SAMPLE_RATE, 3)],
+                          'note': 'Owner-approved bounded auto-widen: only room tone outside the requested interval was replaced; neighbor words stayed protected by the gap bounds; output duration unchanged; listening review required.'}
         patch = generation_samples[int(g0 * SAMPLE_RATE):int(g0 * SAMPLE_RATE) + patch_frames].tolist()
         g_span = [round(g0, 3), round(g1, 3)]
         span_strategy = 'insertion'
@@ -656,7 +715,7 @@ def localized_transplant(source: Path, generation: Path, transcriber, start: flo
         raise EditorError('silent_output', 'Transplant candidate is effectively silent.')
     if signal['peak'] > 1.001:
         raise EditorError('out_of_range_output', 'Transplant candidate exceeds full scale.')
-    return {'method': 'localized_context_transplant',
+    result = {'method': 'localized_context_transplant',
             'generation_span_seconds': g_span,
             'source_interval_seconds': [round(start, 3), round(end, 3)],
             'source_cut_seconds': [round(cut0 / SAMPLE_RATE, 3), round(cut1 / SAMPLE_RATE, 3)],
@@ -671,3 +730,9 @@ def localized_transplant(source: Path, generation: Path, transcriber, start: flo
             'outside_pcm': 'byte-exact and unmoved outside the verified interval; cut clamped inside the interval; output duration identical to source (frame-exact donor fit)',
             'candidate_sha256': sha256_file(output),
             'note': 'Word correctness gated by ASR exact match; naturalness, joins and phrase voice need human listening review.'}
+    if widen_note is not None:
+        result['interval_auto_widened'] = widen_note
+        result['outside_pcm'] = ('byte-exact and unmoved outside the EFFECTIVE auto-widened interval '
+                                 + str(widen_note['effective_interval_seconds'])
+                                 + '; only room tone outside the requested interval was regenerated; output duration identical to source (frame-exact donor fit)')
+    return result
