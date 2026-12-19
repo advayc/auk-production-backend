@@ -17,3 +17,15 @@ rows = diagnostic.run(AUK_WORKER, root/'fixtures', root/'diagnostics-N03',
 * At most two model calls per case, no retries, one active inference worker. Timeout is shared with the backend adapter; ASR/FFmpeg have their own bounded calls. Use the per-case JSON and report for failures; unreviewed WAVs/MP3s stay local. More coverage is separate batches with predetermined seeds, not silently increasing one run.
 
 The historical 8/11 automatic result and 2/12 private staging result are distinct from all diagnostics here. Do not aggregate them or treat a successful donor transcript as naturalness or a production gate pass.
+
+## Optional short-window exact donor
+
+When the full-sentence literal donor retains the old word or exact-text donor repeats a phrase, run a separate single model call (do not rerun already-recorded controls):
+
+```python
+rows = diagnostic.run(AUK_WORKER, root/'fixtures', root/'diagnostics-N03-window',
+                      ['N03'], enable=True, seed=42, budget_seconds=600,
+                      arms=('short_window',))
+```
+
+It feeds the same speaker’s actual ASR-bounded reference crop to the model, using only the short amended context as target (N03: “mainly red or yellow with”). This is a distinct prompt and acoustic input. The short donor must pass exact transcript ASR. The runner then joins the actual short candidate between the original source prefix and suffix **only as an intermediate donor**. This assembly is transcribed again in full and never used as the final clip. The original bounded transplant extracts a patch from the verified donor and cannot change any sample outside the same ASR context. Any failure retains the diagnostic reason. Short-context speaker score is recorded separately and never substitutes for production review; whole assembled speaker QA can be dominated by unchanged source speech. All outputs still require genuine listening before any production claim.
