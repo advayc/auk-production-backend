@@ -33,7 +33,7 @@ Tencent AuK GGUF models, with Whisper transcript checks and SpeechBrain speaker 
 
 A measured 38.5-second enhance took about 6 minutes on T4 and 1.2 minutes on L4, using about 7.5/7.2 GiB peak sampled VRAM. Observed Colab rates were 1.2-1.5 compute units/hour on T4 and 1.94 on L4; rates vary. Other operations were not timed in that session.
 
-See [test cases](demos/TEST_CASES.md) and [detailed results and limits](backend/reports/77-STATUS_DETAIL_2026-11-20.md).
+See [test cases](demos/TEST_CASES.md), [detailed results and limits](backend/reports/77-STATUS_DETAIL_2026-11-20.md), and the [Natural11 short-word remix benchmark](benchmark/natural11/README.md) for regenerating real-speech inputs and judging final MP3s.
 
 ## Notes
 
