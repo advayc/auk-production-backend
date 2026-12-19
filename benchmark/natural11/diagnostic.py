@@ -8,7 +8,7 @@ import time
 
 import natural11
 from auk_reliability.core import (
-    atomic_bytes, atomic_json, command, decode_response, normalized_tokens, validate_output,
+    atomic_bytes, atomic_json, command, decode_response, normalized_tokens, prepare_audio, validate_output,
 )
 from auk_reliability.policy import plan_request
 from auk_reliability.remix import remix_aligned_bed
@@ -54,7 +54,35 @@ def _plans(case, seed):
     return {"literal": dict(params, original_text=before, replacement_text=after), "exact_text": exact}
 
 
-def _case(worker, fixtures, case, folder, profile, seed, deadline):
+def _short_window(worker, case, src, interval, arm_dir, seed):
+    """An exact short donor from measured original-speaker context, not a release path."""
+    if interval is None:
+        raise ValueError("Short-window arm requires exact source-ASR alignment")
+    a, b = case["context_token_range_0based"]
+    source = " ".join(normalized_tokens(case["source_transcript"])[a:b])
+    expected = " ".join(normalized_tokens(case["expected_transcript"])[a:b])
+    ref = arm_dir / "original-speaker-context.wav"
+    length = prepare_audio(src, ref, *interval, worker.limits)["signal"]["duration_seconds"]
+    args = {"source_text": source, "segment_text": source, "edited_segment_text": expected,
+            "original_text": source, "replacement_text": expected, "segment_scope": "whole_clip",
+            "rights_confirmed": True, "seed": seed}
+    return ref, plan_request("transcript_editor", "replace", args, length, worker.limits)
+
+
+def _assemble_real_donor(src, donor, interval, destination):
+    """Experimental alignment aid: actual decoded audio, no manufactured ASR results."""
+    import numpy as np
+    from scipy.io import wavfile
+    original, short = (natural11.read_pcm(p) for p in (src, donor))
+    lo, hi = (round(t * natural11.SR) for t in interval)
+    if not 0 <= lo < hi <= len(original):
+        raise ValueError("Short donor reference interval is invalid")
+    assembled = np.concatenate((original[:lo], short, original[hi:]))
+    wavfile.write(destination, natural11.SR, assembled.astype(np.int16))
+    return destination
+
+
+def _case(worker, fixtures, case, folder, profile, seed, deadline, arms):
     refs = natural11._refs(fixtures, case)
     src = refs["voice"]
     rate = natural11.SR
@@ -77,7 +105,8 @@ def _case(worker, fixtures, case, folder, profile, seed, deadline):
     # No-edit control checks that strict ASR does not accept the old word as the new one.
     row["unchanged_voice_exact_target"] = [w["token"] for w in readback] == normalized_tokens(case["expected_transcript"])
     atomic_json(folder / "case.json", row)
-    for name, params in plans.items():
+    for name in arms:
+        params = plans['exact_text' if name == 'short_window' else name]
         arm = {"seed": seed, "elapsed_seconds": None, "model_generated": False,
                "listening_status": "not performed", "release_eligible": False}
         row["arms"][name] = arm
@@ -89,19 +118,32 @@ def _case(worker, fixtures, case, folder, profile, seed, deadline):
         arm_dir.mkdir()
         try:
             plan = plan_request("transcript_editor", "replace", params, duration, worker.limits)
-            arm["instruction"] = plan.get("instruction")
+            donor_plan, reference = plan, src
+            if name == "short_window":
+                reference, donor_plan = _short_window(worker, case, src, interval, arm_dir, seed)
+                arm["reference_seconds"] = interval
+            arm["instruction"] = donor_plan.get("instruction")
             arm["model_call_attempted"] = True
-            result, timing = worker.adapter.run(profile, src, plan)
+            result, timing = worker.adapter.run(profile, reference, donor_plan)
             arm["model_generated"] = True
             arm["model_timing"] = timing
             raw, donor = arm_dir / "donor-raw.wav", arm_dir / "donor.wav"
             atomic_bytes(raw, decode_response(result, worker.limits))
-            signal = validate_output(raw, plan["target_seconds"], worker.limits)["signal"]
+            signal = validate_output(raw, donor_plan["target_seconds"], worker.limits)["signal"]
             if signal["near_full_scale_fraction"] > .005 or signal["rms_dbfs"] < -55:
                 raise ValueError("model donor is clipped or effectively inaudible")
             command(["ffmpeg", "-v", "error", "-nostdin", "-xerror", "-i", str(raw),
                      "-c:a", "pcm_s16le", "-y", str(donor)], timeout=worker.limits.ffmpeg_timeout)
-            arm["whole_line_control"] = _checks(worker, src, donor, plan)
+            if name == "short_window":
+                arm["short_context_qa"] = _checks(worker, reference, donor, donor_plan)
+                # No token fixes: verify actual short donor ASR before embedding audio.
+                if not arm["short_context_qa"].get("checks", {}).get("transcript", {}).get("passed"):
+                    arm["localized_status"] = "short donor transcript did not match"
+                    continue
+                donor = _assemble_real_donor(src, donor, interval, arm_dir/"context-assembled-donor.wav")
+                arm["assembled_donor_qa"] = _checks(worker, src, donor, plan)
+            else:
+                arm["whole_line_control"] = _checks(worker, src, donor, plan)
             if name == "exact_text":
                 arm["whole_line_control"]["mix"] = _whole_mix(donor, refs["bed"], arm_dir/"control-entire-voice.wav")
             if interval is None:
@@ -130,8 +172,9 @@ def _case(worker, fixtures, case, folder, profile, seed, deadline):
     return row
 
 
-def run(worker, fixtures, output, case_ids, *, enable=False, profile="base_f32", seed=42, budget_seconds=900):
-    """Compare at most 4 cases × two donor arms; one vendor call per arm, no retries."""
+def run(worker, fixtures, output, case_ids, *, enable=False, profile="base_f32", seed=42, budget_seconds=900,
+        arms=("literal", "exact_text")):
+    """At most 4 cases × two selected arms; one vendor call per arm, no retries."""
     if enable is not True:
         raise ValueError("This will run live inference; explicitly enable the approved bounded diagnostic.")
     runtime = worker.runtime_profile
@@ -139,6 +182,8 @@ def run(worker, fixtures, output, case_ids, *, enable=False, profile="base_f32",
         raise ValueError("Live runtime and its ASR are required.")
     if not (60 <= budget_seconds <= 1800 and 1 <= len(case_ids) <= 4 and len(case_ids)==len(set(case_ids))):
         raise ValueError("Supply 1–4 unique cases and 60–1800 s wall clock budget.")
+    if not 1 <= len(arms) <= 2 or len(set(arms)) != len(arms) or not set(arms) <= {"literal", "exact_text", "short_window"}:
+        raise ValueError("Select one or two distinct diagnostic arms.")
     natural11.verify(fixtures)
     index = {c["id"]: c for c in natural11._cases(fixtures)}
     selected = [index[c] for c in case_ids]
@@ -155,10 +200,10 @@ def run(worker, fixtures, output, case_ids, *, enable=False, profile="base_f32",
                 break
             case_dir = output / case["id"]
             case_dir.mkdir()
-            rows.append(_case(worker, fixtures, case, case_dir, profile, seed, deadline))
+            rows.append(_case(worker, fixtures, case, case_dir, profile, seed, deadline, arms))
             atomic_json(output/"report.json", {"status": "research diagnostic only", "release_eligible": False,
                 "human_listening": "not performed", "profile": profile, "seed": seed, "budget_seconds": budget_seconds,
-                "max_model_calls": len(selected)*2, "cases": rows,
+                "arms": list(arms), "max_model_calls": len(selected)*len(arms), "cases": rows,
                 "attempted_model_calls": sum(a.get("model_call_attempted", False) for c in rows for a in c["arms"].values()),
                 "manifest_sha256": hashlib.sha256((Path(fixtures)/"natural11.json").read_bytes()).hexdigest()})
     finally:
