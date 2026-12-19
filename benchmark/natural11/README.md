@@ -66,3 +66,5 @@ The blinded folder includes source/no-op controls and all available final MP3s. 
 ## Attribution
 
 Junichi Yamagishi, Christophe Veaux, and Kirsten MacDonald. *CSTR VCTK Corpus: English Multi-speaker Corpus for CSTR Voice Cloning Toolkit (version 0.92)*. University of Edinburgh, 2019. [Dataset DOI](https://doi.org/10.7488/ds/2645) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The example inputs are modified (resampled, gain-adjusted, combined with generated backgrounds). No customer audio is included. This dataset's license does not grant commercial rights to the separately licensed Qwen/AuK model stack; preserve the notebook safeguards.
+
+For the separate locked Instinct fixture rerun, see [Historical11](HISTORICAL11.md).

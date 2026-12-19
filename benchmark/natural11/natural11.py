@@ -175,14 +175,20 @@ def _refs(root, case):
     return {key: Path(root)/value["path"] for key,value in case["files"].items()}
 
 
+def _manifest(root):
+    return json.loads((Path(root)/"natural11.json").read_text())
+
+
 def _cases(root):
-    return json.loads((Path(root)/"natural11.json").read_text())["cases"]
+    return _manifest(root)["cases"]
 
 
 def verify(root):
     import numpy as np
-    cases = _cases(root)
-    if [c["id"] for c in cases] != [f"N{i:02d}" for i in range(1,12)]:
+    manifest = _manifest(root)
+    cases = manifest["cases"]
+    prefix = {"natural11": "N", "historical11": "H"}[manifest.get("suite", "natural11")]
+    if [c["id"] for c in cases] != [f"{prefix}{i:02d}" for i in range(1,12)]:
         raise ValueError("expected the preregistered 11 cases")
     for case in cases:
         i = case["source_token_index_0based"]
@@ -362,7 +368,8 @@ def score(fixtures,runs,public_dir,private_key,reviews):
         r=json.loads(run_path.read_text()) if run_path.is_file() else {}
         b=next((blind for blind,x in key.items() if x["kind"]=="edited" and x["id"]==c["id"]),None)
         review=idx.get(b,{})
-        file_ok=bool(b and sha(Path(public_dir)/f"{b}.mp3")==key[b]["sha256"]==r.get("export_sha256"))
+        file_ok=bool(b and r.get("runtime_provenance",{}).get("simulation") is False
+                     and sha(Path(public_dir)/f"{b}.mp3")==key[b]["sha256"]==r.get("export_sha256"))
         reviewed_cases += bool(file_ok and review.get("transcript","").strip())
         exact=file_ok and words(review.get("transcript",""))==words(c["expected_transcript"])
         natural=file_ok and all(review.get(k,"").lower()=="pass" for k in
@@ -388,7 +395,8 @@ def score(fixtures,runs,public_dir,private_key,reviews):
     return {"total":11,**counts,"edited_cases_listened":reviewed_cases,
             "status":"unscored" if not reviewed_cases else "partial" if reviewed_cases<11 else "scored",
             "cases":result,"controls":controls,
-            "scope":"New VCTK suite, not historical cases; passing requires real model outputs plus actual listening."}
+            "scope":_manifest(fixtures)["scope"],
+            "acceptance":"Passing requires real model outputs plus actual listening."}
 
 
 def main():
