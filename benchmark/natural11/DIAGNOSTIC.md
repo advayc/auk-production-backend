@@ -29,3 +29,14 @@ rows = diagnostic.run(AUK_WORKER, root/'fixtures', root/'diagnostics-N03-window'
 ```
 
 It feeds the same speaker’s actual ASR-bounded reference crop to the model, using only the short amended context as target (N03: “mainly red or yellow with”). This is a distinct prompt and acoustic input. The short donor must pass exact transcript ASR. The runner then joins the actual short candidate between the original source prefix and suffix **only as an intermediate donor**. This assembly is transcribed again in full and never used as the final clip. The original bounded transplant extracts a patch from the verified donor and cannot change any sample outside the same ASR context. Any failure retains the diagnostic reason. Short-context speaker score is recorded separately and never substitutes for production review; whole assembled speaker QA can be dominated by unchanged source speech. All outputs still require genuine listening before any production claim.
+
+## N03 only: same-recording token reuse (zero AuK generation calls)
+
+The original speech in N03 already contains two “or” tokens. This optional research control independently measures both original donor timings and the target “and” timing using exact full-source ASR. It tries at most three deterministic candidates, rejects distant fits, keeps both adjacent words outside the sample support, and does not manipulate the separate bed. Only technical-passing candidates are exported as research MP3s. Speaker QA on near-identical full audio is not evidence that the borrowed transition sounds natural.
+
+```python
+import token_reuse
+print(token_reuse.run(AUK_WORKER, root/'fixtures', root/'diagnostics-N03-token', enable=True))
+```
+
+Get `token_reuse.py` from a pinned commit beside `natural11.py`. Only the exact frozen Natural11 data are accepted. A small PCM fade is inside the replaced token and adjacent-sample steps at the cut are logged as hints, not click scores. A real listener must independently check the target, both neighbours, coarticulation, audible clicks and background continuity. This test has no production or naturalness pass field.
