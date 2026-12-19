@@ -4,6 +4,7 @@ from pathlib import Path
 from .core import (Limits, EditorError, WallClockAbort, LocalAuKServer, atomic_json, atomic_bytes, sha256_file,
  scoped_limits, probe_audio, prepare_audio, validate_output, decode_response, command, utc_now, normalized_tokens)
 from .policy import plan_request, RETRYABLE, PROFILES
+from .phrase import phrase_spans, replace_span
 from .qa import SemanticQAGate
 from .segment import normalize_recording, verify_alignment, splice
 from .transplant import insert_transplant, localized_transplant
@@ -13,6 +14,7 @@ from .nvdel_surgical import remove_nonverbal
 from .trimdelete import boundary_estimate, candidate_cuts, trim_delete
 from .stylefix import prosody_transplant
 from .enhance import run_voice_enhancer
+from .remix import check_bed_format, remix_aligned_bed
 
 @dataclasses.dataclass
 class Result:
@@ -70,11 +72,15 @@ class ReliabilityWorker:
    end=meta['duration_seconds']
   if mode=='transcript_editor' and end is None: raise EditorError('missing_interval','Transcript editing requires explicit segment_start/end_seconds.')
   localized=mode=='transcript_editor' and not whole_clip
+  bed=p.get('background_bed_path')
+  if bed and (not localized or operation!='replace'):
+   raise EditorError('remix_scope_invalid','A supplied background bed is supported only for localized replacement on isolated dry voice.')
   if localized:
    src_txt=p.get('source_text','');seg_txt=p.get('segment_text','')
-   if not seg_txt or src_txt.count(seg_txt)!=1:
+   spans=phrase_spans(src_txt,seg_txt)
+   if len(spans)!=1:
     raise EditorError('localized_segment_not_unique','Localized edits need segment_text to occur exactly once in source_text.')
-   full_edited=src_txt.replace(seg_txt,p.get('edited_segment_text',''),1)
+   full_edited=replace_span(src_txt,spans[0],p.get('edited_segment_text',''))
   rid=uuid.uuid4().hex;folder=self.root/rid;folder.mkdir()
   request_started=time.monotonic();attempts=[];selected=None;technical=False;qa_pass=False;reason=None
   atomic_json(folder/'request.json',{'id':rid,'mode':mode,'operation':operation,'parameters':p,
@@ -91,13 +97,28 @@ class ReliabilityWorker:
    raise
   full=folder/'normalized-source.wav'
   if mode=='transcript_editor':full_duration=normalize_recording(source,full,limits)
+  if bed:check_bed_format(source,bed)
   if localized:
    # Localized edits generate from the full clip (speaker context intact) and
    # transplant the changed phrase back into the verified interval. The old
    # standalone-segment generation lost speaker identity (A/B 2026-10-17).
-   plan_full=plan_request(mode,operation,{**p,'segment_scope':'whole_clip','segment_text':src_txt,
-    'edited_segment_text':full_edited},full_duration,limits)
+   full_params={**p,'segment_scope':'whole_clip','segment_text':src_txt,'edited_segment_text':full_edited}
+   if operation=='replace' and len(phrase_spans(src_txt,p.get('original_text','')))!=1:
+    # The short word can repeat elsewhere in the source, even when the reviewed
+    # context is unambiguous. Give the model the unique context instead.
+    full_params.update(original_text=seg_txt,replacement_text=p['edited_segment_text'])
+   plan_full=plan_request(mode,operation,full_params,full_duration,limits)
    gen_input=full;active_plan=plan_full
+   exact_donor=None
+   if operation=='replace':
+    before=normalized_tokens(seg_txt); after=normalized_tokens(p['edited_segment_text'])
+    if len(before)==len(after):
+     differences=[(a,b) for a,b in zip(before,after) if a!=b]
+     if len(differences)==1 and min(map(len,differences[0]))<=3:
+      # If AuK ignores a tiny edit, retry using its verbatim donor prompt.
+      # Donor generation must still pass alignment, localized splice and final QA.
+      exact_donor=plan_request(mode,operation,{**full_params,'original_text':src_txt,
+                       'replacement_text':full_edited},full_duration,limits)
   else:
    gen_input=prepared;active_plan=plan
   if operation=='nonverbal_remove' and not localized and self.gate.transcriber is not None:
@@ -186,10 +207,13 @@ class ReliabilityWorker:
     raise WallClockAbort(f'Wall-clock budget exhausted before attempt {number} of request {rid}.')
    if hasattr(self.adapter,'deadline'):self.adapter.deadline=self.deadline
    ad=folder/f'attempt-{number:02d}';ad.mkdir();began=time.monotonic()
+   if localized and number>1 and exact_donor is not None and reason in (
+     'transplant_generation_mismatch','qa_failed'):
+    active_plan=exact_donor
    active_plan['seed']=(p.get('seed',42)+number-1)%(2**31)
-   record={'attempt':number,'seed':plan['seed'],'model_profile':profile,'runtime_profile':self.runtime_profile,
+   record={'attempt':number,'seed':active_plan['seed'],'model_profile':profile,'runtime_profile':self.runtime_profile,
       'started_at':utc_now(),'technical_success':False,'automatic_qa_pass':False,'failure_reason':None,
-      'artifact_paths':[],'plan':dict(plan),'selected':False}
+      'artifact_paths':[],'plan':dict(plan),'generation_plan':dict(active_plan),'selected':False}
    raw=ad/'raw.wav';out=ad/'output.wav'
    try:
     response,timing=self.adapter.run(profile,gen_input,active_plan);record['model_timing']=timing
@@ -237,7 +261,13 @@ class ReliabilityWorker:
     else:
      qa=self.gate.check(prepared,final,plan);record['qa']=qa
     qa_pass=qa['automatic_pass'];record['automatic_qa_pass']=qa_pass
-    if qa_pass:selected=str(final);record['selected']=True;reason=None
+    if qa_pass:
+     if bed:
+      mixed=ad/'remixed.wav'
+      record['remix']=remix_aligned_bed(full,final,bed,mixed,float(start),float(end))
+      record['artifact_paths'].append(str(mixed))
+      final=mixed
+     selected=str(final);record['selected']=True;reason=None
     else:
      reason='qa_unverified' if qa['unverified'] else 'qa_failed';record['failure_reason']=reason
      if (mode=='transcript_editor' and operation=='insert' and self.gate.transcriber is not None
@@ -269,7 +299,7 @@ class ReliabilityWorker:
     reason=getattr(exc,'code',type(exc).__name__);record['failure_reason']=reason
     record['error_detail']=str(exc)[:1800]
     # A technically valid artifact is never lost merely because later QA failed.
-    qa_pass=False
+    qa_pass=False;record['automatic_qa_pass']=False
    record['latency_seconds']=time.monotonic()-began;attempts.append(record)
    atomic_json(ad/'attempt.json',record)
    atomic_json(folder/'attempts.json',attempts)
