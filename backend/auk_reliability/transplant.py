@@ -134,7 +134,7 @@ def _borrowed_room_fit(source_words, gen_words, generation_samples,
             blend = (out[-xf:] * ca + room_src[:xf] * (1 - ca)).astype(_np.int32)
             out = _np.concatenate([out[:-xf], blend, room_src[xf:]])
         return out[:n]
-    for extra in range(1 if local_donor else suffix + 1):
+    for extra in range(0, suffix + 1):
         s1e = s1i + extra
         e1 = m - suffix + extra
         if s1e > len(source_words) or e1 > m:
@@ -540,7 +540,7 @@ def localized_transplant(source: Path, generation: Path, transcriber, start: flo
                         fitted = (cut0_b, cut1_b, p0, 0,
                                   [round(p0 / SAMPLE_RATE, 3), round((p0 + cut_frames_b) / SAMPLE_RATE, 3)])
             else:
-                for extra in range(0, suffix + 1):
+                for extra in range(1 if local_donor else suffix + 1):
                     s1e = s1i + extra
                     e1 = m - suffix + extra
                     if s1e > len(source_words) or e1 > m:
