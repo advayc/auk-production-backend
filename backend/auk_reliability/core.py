@@ -1,5 +1,6 @@
 # @title Core types, configuration, and edit planning
 from __future__ import annotations
+from .phrase import phrase_spans, replace_span
 
 import array
 import base64
@@ -247,9 +248,10 @@ def build_plan(spec: EditSpec, duration: float, limits: Limits) -> dict:
             raise EditorError('invalid_replacement', 'Provide different nonempty old and new words.')
         if not spec.source_transcript.strip():
             raise EditorError('missing_transcript', 'Word replacement requires a human-checked source transcript.')
-        if spec.source_transcript.count(spec.old_words) != 1:
+        occurrences = phrase_spans(spec.source_transcript, spec.old_words)
+        if len(occurrences) != 1:
             raise EditorError('ambiguous_replacement', 'The old words must occur exactly once in the source transcript. Select a smaller clip for repeated words.')
-        derived = spec.source_transcript.replace(spec.old_words, spec.new_words, 1)
+        derived = replace_span(spec.source_transcript, occurrences[0], spec.new_words)
         if expected and expected != derived:
             raise EditorError('transcript_conflict', 'Expected transcript disagrees with the specified replacement.')
         expected = derived

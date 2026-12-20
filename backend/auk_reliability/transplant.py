@@ -425,7 +425,13 @@ def localized_transplant(source: Path, generation: Path, transcriber, start: flo
         else:
             source_words = _flat_word_tokens(transcriber(Path(source)))
             stokens = [w['token'] for w in source_words]
-            s0i, s1i = _find_unique_span(stokens, changed_source, 'The changed source words')
+            if stokens == source_tokens:
+                # Full, exact alignment disambiguates repeated function words by
+                # their position in the checked transcript rather than global
+                # word uniqueness. The reviewed acoustic bounds still apply.
+                s0i, s1i = prefix, prefix + len(changed_source)
+            else:
+                s0i, s1i = _find_unique_span(stokens, changed_source, 'The changed source words')
             w0, w1 = source_words[s0i], source_words[s1i - 1]
         if w0['start'] < start - 0.05 or w1['end'] > end + 0.05:
             raise EditorError('transplant_span_ambiguous',

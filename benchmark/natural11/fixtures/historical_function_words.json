@@ -1,0 +1,101 @@
+[
+  {
+    "clip": "benchmark/clean-vctk/vctk-p363_029-mic1.wav",
+    "sha256": "e6723719edf742b2ea0c457580bdbfe6a8eabf2ac767c06783b7c509092ac5cb",
+    "word_index": 4,
+    "old": "and",
+    "new": "then",
+    "source_text": "He scored one goal and was on fire.",
+    "edited_text": "He scored one goal then was on fire."
+  },
+  {
+    "clip": "benchmark/clean-vctk/vctk-p300_028-mic1.wav",
+    "sha256": "d3b355c5721aae61dd5e66d725d293d9f7057e5e89af92001710771052ab3e87",
+    "word_index": 7,
+    "old": "and",
+    "new": "or",
+    "source_text": "The important thing was to be there and to experience it.",
+    "edited_text": "The important thing was to be there or to experience it."
+  },
+  {
+    "clip": "benchmark/clean-vctk2/vctk-p240_015-mic1.wav",
+    "sha256": "bd89226863d3b55f80c0b7196d8b345675a5df0e7af9f2ce0ea712a37ea995b3",
+    "word_index": 16,
+    "old": "or",
+    "new": "and",
+    "source_text": "The Greeks used to imagine that it was a sign from the gods to foretell war or heavy rain.",
+    "edited_text": "The Greeks used to imagine that it was a sign from the gods to foretell war and heavy rain."
+  },
+  {
+    "clip": "benchmark/clean-vctk2/vctk-p261_015-mic1.wav",
+    "sha256": "0aa08985e71d4b0ad86d48c8caafef64b193a7f079806ebd5bf54b21c166669c",
+    "word_index": 16,
+    "old": "or",
+    "new": "and",
+    "source_text": "The Greeks used to imagine that it was a sign from the gods to foretell war or heavy rain.",
+    "edited_text": "The Greeks used to imagine that it was a sign from the gods to foretell war and heavy rain."
+  },
+  {
+    "clip": "benchmark/clean-vctk/vctk-p317_025-mic1.wav",
+    "sha256": "502a1859d46f48539fcc862b25f88941a9c22a24677e37b1b3cc0bae0878bb00",
+    "word_index": 2,
+    "old": "the",
+    "new": "some",
+    "source_text": "They have the cash to do that.",
+    "edited_text": "They have some cash to do that."
+  },
+  {
+    "clip": "benchmark/clean-vctk/vctk-p351_031-mic1.wav",
+    "sha256": "f39af41290672a840ee2c0f62af133a9aba61d357f7cdf2fe5278501d34edbbe",
+    "word_index": 4,
+    "old": "the",
+    "new": "that",
+    "source_text": "He added, we have the same desire.",
+    "edited_text": "He added, we have that same desire."
+  },
+  {
+    "clip": "benchmark/clean-vctk2/vctk-p226_006-mic1.wav",
+    "sha256": "3506b52f9a5179c5f04c622fddc01aa6f8f860a6f2046b5f0c8bafffacdf5253",
+    "word_index": 13,
+    "old": "a",
+    "new": "one",
+    "source_text": "When the sun light strikes, rain drops in the air. They act as a prism and form a rainbow.",
+    "edited_text": "When the sun light strikes, rain drops in the air. They act as one prism and form a rainbow."
+  },
+  {
+    "clip": "benchmark/clean-vctk2/vctk-p254_018-mic1.wav",
+    "sha256": "2756c53c225b942f80b63fefae61c8c40ed754ef0e287e96910b07f3461e8951",
+    "word_index": 8,
+    "old": "a",
+    "new": "the",
+    "source_text": "Aristotle thought that the rainbow is caused by a flexion of the sun's rays by the rain.",
+    "edited_text": "Aristotle thought that the rainbow is caused by the flexion of the sun's rays by the rain."
+  },
+  {
+    "clip": "benchmark/clean-vctk/vctk-p376_029-mic2.wav",
+    "sha256": "c322c8f4fc88845c8fe9b0a1b86cef36df5c0ba5fa54029338279962d3c32e74",
+    "word_index": 4,
+    "old": "in",
+    "new": "by",
+    "source_text": "I am not interested in the past.",
+    "edited_text": "I am not interested by the past."
+  },
+  {
+    "clip": "benchmark/clean-vctk2/vctk-p248_012-mic1.wav",
+    "sha256": "5e2d7f2f2dec5072ef9a92dfbf797ad064bc7d58099f59f688695e601d57b79b",
+    "word_index": 8,
+    "old": "in",
+    "new": "through",
+    "source_text": "Throughout the centuries, people have explained the rainbow in various ways.",
+    "edited_text": "Throughout the centuries, people have explained the rainbow through various ways."
+  },
+  {
+    "clip": "benchmark/clean-vctk/vctk-p363_029-mic1.wav",
+    "sha256": "e6723719edf742b2ea0c457580bdbfe6a8eabf2ac767c06783b7c509092ac5cb",
+    "word_index": 6,
+    "old": "on",
+    "new": "near",
+    "source_text": "He scored one goal and was on fire.",
+    "edited_text": "He scored one goal and was near fire."
+  }
+]

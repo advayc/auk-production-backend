@@ -1,0 +1,447 @@
+{
+  "attribution": {
+    "creators": [
+      "Junichi Yamagishi",
+      "Christophe Veaux",
+      "Kirsten MacDonald"
+    ],
+    "license": "https://creativecommons.org/licenses/by/4.0/",
+    "modifications": "Speech source downsampled and jointly gain-adjusted; repo café noise reconstructed or repo music generator reused on selected speech; test edits authored separately.",
+    "name": "CSTR VCTK Corpus, version 0.92",
+    "source": "https://doi.org/10.7488/ds/2645"
+  },
+  "cases": [
+    {
+      "bed_id": "music-12db:p226_006-mic1",
+      "bed_kind": "music-12db",
+      "bed_reference": "benchmark/gen_benchmark_corpus.py:music_bed",
+      "context_token_range_0based": [
+        3,
+        8
+      ],
+      "expected_transcript": "When the sunlight strikes raindrops through the air, they act as a prism and form a rainbow.",
+      "files": {
+        "bed": {
+          "path": "N01/bed.wav",
+          "sha256": "214d5d757d5b765c9160fa0419b3a4d8842ef63676707f19b3ba39a55fe9bbb0"
+        },
+        "original_mix": {
+          "path": "N01/original_mix.wav",
+          "sha256": "93c87003612b8b16ee03c0f5ef8405092b705f64a1e95f7d583c214da5f2538d"
+        },
+        "voice": {
+          "path": "N01/voice.wav",
+          "sha256": "67b03d0abca4e7407dcb894942236e7763a20545b6c7ead75d56f3870894d6c9"
+        }
+      },
+      "frames": 157099,
+      "id": "N01",
+      "new": "through",
+      "next_word": "the",
+      "occurrence_1based": 1,
+      "old": "in",
+      "old_word_count": 1,
+      "prev_word": "raindrops",
+      "replacement_context": "strikes raindrops through the air",
+      "review_context": "strikes raindrops in the air",
+      "sample_rate_hz": 24000,
+      "source_fixture": "benchmark/clean-vctk2/vctk-p226_006-mic1.wav",
+      "source_sha256": "3506b52f9a5179c5f04c622fddc01aa6f8f860a6f2046b5f0c8bafffacdf5253",
+      "source_token_index_0based": 5,
+      "source_transcript": "When the sunlight strikes raindrops in the air, they act as a prism and form a rainbow."
+    },
+    {
+      "bed_id": "noisy-cafe-10db:p228_018-mic1",
+      "bed_kind": "noisy-cafe-10db",
+      "bed_reference": "benchmark/eval-v2/enh-eval-p228_018-mic1-noisy-cafe-10db.wav",
+      "context_token_range_0based": [
+        11,
+        16
+      ],
+      "expected_transcript": "Aristotle thought that the rainbow was caused by reflection of the sun's rays in the rain.",
+      "files": {
+        "bed": {
+          "path": "N02/bed.wav",
+          "sha256": "63639b508aec54545206ab613e5ee0b31f20ca980980a631da1a728622d82de6"
+        },
+        "original_mix": {
+          "path": "N02/original_mix.wav",
+          "sha256": "1849ea5ab3bc4ebc3e24d0339af614a5e963e5b4c58207cd6ea2c9de1c6cc204"
+        },
+        "voice": {
+          "path": "N02/voice.wav",
+          "sha256": "b5f712fdef9445885f95f3f15bdfe70357379545405cfec304aab2dc2a05cc6c"
+        }
+      },
+      "frames": 135033,
+      "id": "N02",
+      "new": "in",
+      "next_word": "the",
+      "occurrence_1based": 2,
+      "old": "by",
+      "old_word_count": 2,
+      "prev_word": "rays",
+      "replacement_context": "sun's rays in the rain",
+      "review_context": "sun's rays by the rain",
+      "sample_rate_hz": 24000,
+      "source_fixture": "benchmark/clean-vctk2/vctk-p228_018-mic1.wav",
+      "source_sha256": "6306f4c80b974f24076ae7a9fa5dfba5f83bb26c85c0b05039a84e808b86088d",
+      "source_token_index_0based": 13,
+      "source_transcript": "Aristotle thought that the rainbow was caused by reflection of the sun's rays by the rain."
+    },
+    {
+      "bed_id": "noisy-cafe-10db:p232_024-mic1",
+      "bed_kind": "noisy-cafe-10db",
+      "bed_reference": "benchmark/eval-v2/enh-eval-p232_024-mic1-noisy-cafe-10db.wav",
+      "context_token_range_0based": [
+        10,
+        15
+      ],
+      "expected_transcript": "This is a very common type of bow, one showing mainly red or yellow, with little or no green or blue.",
+      "files": {
+        "bed": {
+          "path": "N03/bed.wav",
+          "sha256": "9741090db66882485bd1877f45eeffcb7fc6be4939c5d5f26684551f4c4e42aa"
+        },
+        "original_mix": {
+          "path": "N03/original_mix.wav",
+          "sha256": "082f2e2076791a11e23d4c6bbcddda6cffcc44caf997335629accba2d298a7dd"
+        },
+        "voice": {
+          "path": "N03/voice.wav",
+          "sha256": "134bd2f4acaefd28bf30b651ed1d7db61d0d9601f7f5447c19ca20be9dc90f86"
+        }
+      },
+      "frames": 141227,
+      "id": "N03",
+      "new": "or",
+      "next_word": "yellow",
+      "occurrence_1based": 1,
+      "old": "and",
+      "old_word_count": 1,
+      "prev_word": "red",
+      "replacement_context": "mainly red or yellow with",
+      "review_context": "mainly red and yellow with",
+      "sample_rate_hz": 24000,
+      "source_fixture": "benchmark/clean-vctk2/vctk-p232_024-mic1.wav",
+      "source_sha256": "bb961bcfbdfa6d09fd29fe31a41cba0e2e3787e3823e806bd7cc8f4c255e5ca6",
+      "source_token_index_0based": 12,
+      "source_transcript": "This is a very common type of bow, one showing mainly red and yellow, with little or no green or blue."
+    },
+    {
+      "bed_id": "music-12db:p232_024-mic1",
+      "bed_kind": "music-12db",
+      "bed_reference": "benchmark/gen_benchmark_corpus.py:music_bed",
+      "context_token_range_0based": [
+        14,
+        19
+      ],
+      "expected_transcript": "This is a very common type of bow, one showing mainly red and yellow, with little to no green or blue.",
+      "files": {
+        "bed": {
+          "path": "N04/bed.wav",
+          "sha256": "8162d054b09693a024e6673c0dcf4d081205a1ac2e4e199bef39b36502c72c32"
+        },
+        "original_mix": {
+          "path": "N04/original_mix.wav",
+          "sha256": "f453d35533315dfd7dcc3eadece260429856d696eae68a09514d94c1cea3cb33"
+        },
+        "voice": {
+          "path": "N04/voice.wav",
+          "sha256": "f14d3894eea5cfa36f02acedef5bd53ac681961ad905f0dafc6a5230b0542ec4"
+        }
+      },
+      "frames": 141227,
+      "id": "N04",
+      "new": "to",
+      "next_word": "no",
+      "occurrence_1based": 1,
+      "old": "or",
+      "old_word_count": 2,
+      "prev_word": "little",
+      "replacement_context": "with little to no green",
+      "review_context": "with little or no green",
+      "sample_rate_hz": 24000,
+      "source_fixture": "benchmark/clean-vctk2/vctk-p232_024-mic1.wav",
+      "source_sha256": "bb961bcfbdfa6d09fd29fe31a41cba0e2e3787e3823e806bd7cc8f4c255e5ca6",
+      "source_token_index_0based": 16,
+      "source_transcript": "This is a very common type of bow, one showing mainly red and yellow, with little or no green or blue."
+    },
+    {
+      "bed_id": "noisy-cafe-10db:p237_011-mic1",
+      "bed_kind": "noisy-cafe-10db",
+      "bed_reference": "benchmark/eval-v2/enh-eval-p237_011-mic1-noisy-cafe-10db.wav",
+      "context_token_range_0based": [
+        0,
+        4
+      ],
+      "expected_transcript": "When the man looks for something beyond his reach, his friends say he is looking for the pot of gold at the end of the rainbow.",
+      "files": {
+        "bed": {
+          "path": "N05/bed.wav",
+          "sha256": "29870de639b87872c3ac29de46e1a139291dac588088980baeee91e538cdad0d"
+        },
+        "original_mix": {
+          "path": "N05/original_mix.wav",
+          "sha256": "c8e02796532d210e3973831df82ff93a739c60b70678834fa58a12d893a8f8fc"
+        },
+        "voice": {
+          "path": "N05/voice.wav",
+          "sha256": "494e0bfa4fe92295275786e0461549abd1a8fad6b4239ed29fb300153d3ab640"
+        }
+      },
+      "frames": 155037,
+      "id": "N05",
+      "new": "the",
+      "next_word": "man",
+      "occurrence_1based": 1,
+      "old": "a",
+      "old_word_count": 1,
+      "prev_word": "when",
+      "replacement_context": "when the man looks",
+      "review_context": "when a man looks",
+      "sample_rate_hz": 24000,
+      "source_fixture": "benchmark/clean-vctk2/vctk-p237_011-mic1.wav",
+      "source_sha256": "b1a104dd20e7864f53c74c63dc91dcaad7f57eecd72afb6693a4fd0f6fe34d45",
+      "source_token_index_0based": 1,
+      "source_transcript": "When a man looks for something beyond his reach, his friends say he is looking for the pot of gold at the end of the rainbow."
+    },
+    {
+      "bed_id": "music-12db:p240_015-mic1",
+      "bed_kind": "music-12db",
+      "bed_reference": "benchmark/gen_benchmark_corpus.py:music_bed",
+      "context_token_range_0based": [
+        14,
+        19
+      ],
+      "expected_transcript": "The Greeks used to imagine that it was a sign from the gods to foretell war and heavy rain.",
+      "files": {
+        "bed": {
+          "path": "N06/bed.wav",
+          "sha256": "37e2a29d3e92a84a07edc01ac793113d5c678d10959748a5ae066666ff2eaefa"
+        },
+        "original_mix": {
+          "path": "N06/original_mix.wav",
+          "sha256": "83c8d09d5a0beda208c889117a09bf4970c2f533613a3cf26c004b41feee8e1b"
+        },
+        "voice": {
+          "path": "N06/voice.wav",
+          "sha256": "1643d4db3bd8fad4204cc4ac9b0ae42902b67b9bbbefe062afab3a0e1e0ee885"
+        }
+      },
+      "frames": 140864,
+      "id": "N06",
+      "new": "and",
+      "next_word": "heavy",
+      "occurrence_1based": 1,
+      "old": "or",
+      "old_word_count": 1,
+      "prev_word": "war",
+      "replacement_context": "foretell war and heavy rain",
+      "review_context": "foretell war or heavy rain",
+      "sample_rate_hz": 24000,
+      "source_fixture": "benchmark/clean-vctk2/vctk-p240_015-mic1.wav",
+      "source_sha256": "bd89226863d3b55f80c0b7196d8b345675a5df0e7af9f2ce0ea712a37ea995b3",
+      "source_token_index_0based": 16,
+      "source_transcript": "The Greeks used to imagine that it was a sign from the gods to foretell war or heavy rain."
+    },
+    {
+      "bed_id": "noisy-cafe-10db:p248_012-mic1",
+      "bed_kind": "noisy-cafe-10db",
+      "bed_reference": "benchmark/eval-v2/enh-eval-p248_012-mic1-noisy-cafe-10db.wav",
+      "context_token_range_0based": [
+        0,
+        4
+      ],
+      "expected_transcript": "Throughout past centuries people have explained the rainbow in various ways.",
+      "files": {
+        "bed": {
+          "path": "N07/bed.wav",
+          "sha256": "c10f5a774560cfbe30db53dbe16fb3706c3ea03b7f0fce8e7cb42262b7a04899"
+        },
+        "original_mix": {
+          "path": "N07/original_mix.wav",
+          "sha256": "e3cd3a060477f925e83e932c9ba4fb502253e95d53a91c63b4f6cfe248d57598"
+        },
+        "voice": {
+          "path": "N07/voice.wav",
+          "sha256": "75e5640c28b8dec1ce73cdd8dbd0e131cfdea4ea42ca4d30f4baa4c59f3b3297"
+        }
+      },
+      "frames": 154289,
+      "id": "N07",
+      "new": "past",
+      "next_word": "centuries",
+      "occurrence_1based": 1,
+      "old": "the",
+      "old_word_count": 2,
+      "prev_word": "throughout",
+      "replacement_context": "throughout past centuries people",
+      "review_context": "throughout the centuries people",
+      "sample_rate_hz": 24000,
+      "source_fixture": "benchmark/clean-vctk2/vctk-p248_012-mic1.wav",
+      "source_sha256": "5e2d7f2f2dec5072ef9a92dfbf797ad064bc7d58099f59f688695e601d57b79b",
+      "source_token_index_0based": 1,
+      "source_transcript": "Throughout the centuries people have explained the rainbow in various ways."
+    },
+    {
+      "bed_id": "noisy-cafe-10db:p254_018-mic1",
+      "bed_kind": "noisy-cafe-10db",
+      "bed_reference": "benchmark/eval-v2/enh-eval-p254_018-mic1-noisy-cafe-10db.wav",
+      "context_token_range_0based": [
+        8,
+        13
+      ],
+      "expected_transcript": "Aristotle thought that the rainbow was caused by reflection of our sun's rays by the rain.",
+      "files": {
+        "bed": {
+          "path": "N08/bed.wav",
+          "sha256": "f5c8404d8e924c88bcb3d516905aa3431789aeaeaf21826966150514cc5615fb"
+        },
+        "original_mix": {
+          "path": "N08/original_mix.wav",
+          "sha256": "9b589c01eeb91eb413c3690954e19c1705ca9b602fbc62ba5a35eb5ff37a532e"
+        },
+        "voice": {
+          "path": "N08/voice.wav",
+          "sha256": "817ee9e7d07aec4ba7e632e6e73fae57d688d54faaa820f9b6d28c9f49f14410"
+        }
+      },
+      "frames": 138201,
+      "id": "N08",
+      "new": "our",
+      "next_word": "sun's",
+      "occurrence_1based": 2,
+      "old": "the",
+      "old_word_count": 3,
+      "prev_word": "of",
+      "replacement_context": "reflection of our sun's rays",
+      "review_context": "reflection of the sun's rays",
+      "sample_rate_hz": 24000,
+      "source_fixture": "benchmark/clean-vctk2/vctk-p254_018-mic1.wav",
+      "source_sha256": "2756c53c225b942f80b63fefae61c8c40ed754ef0e287e96910b07f3461e8951",
+      "source_token_index_0based": 10,
+      "source_transcript": "Aristotle thought that the rainbow was caused by reflection of the sun's rays by the rain."
+    },
+    {
+      "bed_id": "noisy-cafe-10db:p261_015-mic1",
+      "bed_kind": "noisy-cafe-10db",
+      "bed_reference": "benchmark/eval-v2/enh-eval-p261_015-mic1-noisy-cafe-10db.wav",
+      "context_token_range_0based": [
+        8,
+        13
+      ],
+      "expected_transcript": "The Greeks used to imagine that it was a sign of the gods to foretell war or heavy rain.",
+      "files": {
+        "bed": {
+          "path": "N09/bed.wav",
+          "sha256": "4b25ded9ec0c53179aab9f86660b175bd5c3e4b9442b8659e20a95357fb13ec5"
+        },
+        "original_mix": {
+          "path": "N09/original_mix.wav",
+          "sha256": "93cd4397f86be4b06fdee3c20db2eb1f579c01109874f36f8192bbc0c089af30"
+        },
+        "voice": {
+          "path": "N09/voice.wav",
+          "sha256": "56e6566d38d0be0325c9568627703523912ba483f658391c9d15007792da39db"
+        }
+      },
+      "frames": 136236,
+      "id": "N09",
+      "new": "of",
+      "next_word": "the",
+      "occurrence_1based": 1,
+      "old": "from",
+      "old_word_count": 1,
+      "prev_word": "sign",
+      "replacement_context": "a sign of the gods",
+      "review_context": "a sign from the gods",
+      "sample_rate_hz": 24000,
+      "source_fixture": "benchmark/clean-vctk2/vctk-p261_015-mic1.wav",
+      "source_sha256": "0aa08985e71d4b0ad86d48c8caafef64b193a7f079806ebd5bf54b21c166669c",
+      "source_token_index_0based": 10,
+      "source_transcript": "The Greeks used to imagine that it was a sign from the gods to foretell war or heavy rain."
+    },
+    {
+      "bed_id": "music-12db:p267_018-mic1",
+      "bed_kind": "music-12db",
+      "bed_reference": "benchmark/gen_benchmark_corpus.py:music_bed",
+      "context_token_range_0based": [
+        5,
+        10
+      ],
+      "expected_transcript": "Aristotle thought that the rainbow was caused via reflection of the sun's rays by the rain.",
+      "files": {
+        "bed": {
+          "path": "N10/bed.wav",
+          "sha256": "1cd2a81a8178e76ff34bd029c12a5a16e2b7bcc84fc56e036465786d9fd33104"
+        },
+        "original_mix": {
+          "path": "N10/original_mix.wav",
+          "sha256": "7d7973729b8abb9dcc5510c181e4c06559e37275ec172536ff2384bcc692ec6d"
+        },
+        "voice": {
+          "path": "N10/voice.wav",
+          "sha256": "5f68fd1a406d79e83fca05ff24c8eb57070f6f40d78a98b639bf2ba4e0f0662b"
+        }
+      },
+      "frames": 136269,
+      "id": "N10",
+      "new": "via",
+      "next_word": "reflection",
+      "occurrence_1based": 1,
+      "old": "by",
+      "old_word_count": 2,
+      "prev_word": "caused",
+      "replacement_context": "was caused via reflection of",
+      "review_context": "was caused by reflection of",
+      "sample_rate_hz": 24000,
+      "source_fixture": "benchmark/clean-vctk2/vctk-p267_018-mic1.wav",
+      "source_sha256": "d88c5d2025798aecb5e59cbbef9a87c96ab4398e64983d4c644e644799f408e9",
+      "source_token_index_0based": 7,
+      "source_transcript": "Aristotle thought that the rainbow was caused by reflection of the sun's rays by the rain."
+    },
+    {
+      "bed_id": "noisy-cafe-10db:p272_005-mic1",
+      "bed_kind": "noisy-cafe-10db",
+      "bed_reference": "benchmark/eval-v2/enh-eval-p272_005-mic1-noisy-cafe-10db.wav",
+      "context_token_range_0based": [
+        14,
+        19
+      ],
+      "expected_transcript": "She can scoop these things into three red bags, and we will go meet her Wednesday near the train station.",
+      "files": {
+        "bed": {
+          "path": "N11/bed.wav",
+          "sha256": "38bac3a0bbebe9bea8880c1d64eab48fdeb85a954cff06eb1dd0e6624f983716"
+        },
+        "original_mix": {
+          "path": "N11/original_mix.wav",
+          "sha256": "fe91334e8259ce094a4d0e9ef200602a9e7549f57b0e7aedbf3071c789a571cf"
+        },
+        "voice": {
+          "path": "N11/voice.wav",
+          "sha256": "cb94eabb8c2557de8d330abf9da623e1ead7b7808bbc1474961cf4be4fdbd484"
+        }
+      },
+      "frames": 149573,
+      "id": "N11",
+      "new": "near",
+      "next_word": "the",
+      "occurrence_1based": 1,
+      "old": "at",
+      "old_word_count": 1,
+      "prev_word": "wednesday",
+      "replacement_context": "her wednesday near the train",
+      "review_context": "her wednesday at the train",
+      "sample_rate_hz": 24000,
+      "source_fixture": "benchmark/clean-vctk2/vctk-p272_005-mic1.wav",
+      "source_sha256": "9ed342dde2ca824939c8771dca6885aea10c6d1f7ad46cd09aa0bb514ce10d7e",
+      "source_token_index_0based": 16,
+      "source_transcript": "She can scoop these things into three red bags, and we will go meet her Wednesday at the train station."
+    }
+  ],
+  "reference_repo_commit": "576bf2d28fc7e9a3de7ce6cffebc066687fd685a",
+  "scope": "New reproducible test set, not the engineer's historical 11 clips or an inference result.",
+  "title": "AuK Natural11 short-word remix evaluation"
+}

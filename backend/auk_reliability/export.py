@@ -39,7 +39,10 @@ def export_mp3_final(request_dir):
         record = {'format':'mp3','output_path':str(target),'bitrate_requested_kbps':320,
                   'sample_rate':48000,'processing_sample_rate':24000,'channels':1,'lossy':True,'duration_seconds':ed,
                   'processing_wav_path':str(source),'processing_wav_sha256':sha256_file(source),
-                  'mp3_sha256':sha256_file(target),'automatic_qa_applies_to':'lossless processing WAV',
+                  'mp3_sha256':sha256_file(target),'automatic_qa_applies_to':(
+                      'edited dry voice before remix' if any(
+                          a.get('selected') and a.get('remix') for a in result.get('attempts',[]))
+                      else 'lossless processing WAV'),
                   'human_listening':'unscored; export does not approve quality',
                   'note':'MP3 is the final delivery file. WAV is retained for lossless processing and QA.'}
         atomic_json(root/'final-export.json',record)

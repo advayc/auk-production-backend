@@ -48,6 +48,7 @@ Honesty contract:
 from __future__ import annotations
 import array, dataclasses, difflib, hashlib, json, math, shutil, sys, uuid, wave
 from pathlib import Path
+from .phrase import phrase_spans
 from .core import EditorError, Limits, atomic_json, compare_transcript, normalized_tokens, sha256_file, utc_now, flow_key_create, flow_mac
 
 # Words below this ASR probability are flagged for review before their span can
@@ -236,9 +237,10 @@ class TranscriptSession:
         full = self.text
         if not span_text.strip():
             raise EditorError('span_empty', 'Select a non-empty span.')
-        if full.count(span_text) != 1:
+        matches = phrase_spans(full, span_text)
+        if len(matches) != 1:
             raise EditorError('span_not_unique', 'The selected span must occur exactly once in the current transcript.')
-        before, _, _ = full.partition(span_text)
+        before = full[:matches[0][0]]
         first = len(before.split())
         count = len(span_text.split())
         span = self.words[first:first + count]

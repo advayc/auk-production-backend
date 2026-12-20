@@ -1,6 +1,7 @@
 """Explicit application policy, not a claim about the model's capabilities."""
 import os, re
 from .core import EditorError, EditSpec, build_plan, _quote_words
+from .phrase import phrase_spans, replace_span
 OPERATIONS = {
  'voice_editor': ('emotion','voice_characteristics','whisper','speed','custom','nonverbal_remove'),
  'voice_enhancer': ('enhance','denoise','dereverb'),
@@ -71,17 +72,20 @@ def plan_request(mode, operation, p, duration, limits):
    raise EditorError('missing_segment_transcript','Provide checked segment_text and explicit segment_start/end_seconds.')
   old=p.get('original_text',''); text=p.get('text',''); replacement=p.get('replacement_text','')
   if operation=='replace':
-   if not old or not replacement or before.count(old)!=1:
+   matches=phrase_spans(before,old)
+   if not replacement or len(matches)!=1:
     raise EditorError('ambiguous_edit','Replacement must identify exactly one phrase inside segment_text.')
-   derived=before.replace(old,replacement,1)
+   derived=replace_span(before,matches[0],replacement)
   elif operation=='delete':
-   if not text or before.count(text)!=1: raise EditorError('ambiguous_edit','Delete text must occur exactly once in segment_text.')
-   derived=' '.join(before.replace(text,'',1).split())
+   matches=phrase_spans(before,text)
+   if len(matches)!=1: raise EditorError('ambiguous_edit','Delete text must occur exactly once in segment_text.')
+   derived=' '.join(replace_span(before,matches[0],'').split())
   else:
    anchor=p.get('anchor',''); position=p.get('position')
-   if not text or not anchor or before.count(anchor)!=1 or position not in ('before','after'):
+   matches=phrase_spans(before,anchor)
+   if not text or len(matches)!=1 or position not in ('before','after'):
     raise EditorError('ambiguous_edit','Insertion needs a unique anchor and before/after position.')
-   derived=before.replace(anchor, (text+' '+anchor) if position=='before' else (anchor+' '+text),1)
+   derived=replace_span(before,matches[0],(text+' '+anchor) if position=='before' else (anchor+' '+text))
   if ' '.join(expected.split())!=' '.join(derived.split()):
    raise EditorError('transcript_conflict','edited_segment_text does not match the requested edit.')
   span=None
