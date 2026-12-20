@@ -134,7 +134,7 @@ def _borrowed_room_fit(source_words, gen_words, generation_samples,
             blend = (out[-xf:] * ca + room_src[:xf] * (1 - ca)).astype(_np.int32)
             out = _np.concatenate([out[:-xf], blend, room_src[xf:]])
         return out[:n]
-    for extra in range(0, suffix + 1):
+    for extra in range(1 if local_donor else suffix + 1):
         s1e = s1i + extra
         e1 = m - suffix + extra
         if s1e > len(source_words) or e1 > m:
@@ -288,6 +288,25 @@ def insert_transplant(source: Path, generation: Path, transcriber, anchor: str, 
     return info
 
 
+def _unique_three_word_donor(words, expected, at, duration):
+    """Map only a uniquely heard changed word and its immediate neighbors."""
+    if not 0 < at < len(expected) - 1:
+        return None
+    wanted = expected[at-1:at+2]
+    tokens = [w['token'] for w in words]
+    # The same three words must be unique in both complete transcripts.
+    def hits(seq):
+        return [i for i in range(len(seq)-2) if seq[i:i+3] == wanted]
+    donor = hits(tokens)
+    if hits(expected) != [at-1] or len(donor) != 1:
+        return None
+    i = donor[0]
+    a, b, c = words[i:i+3]
+    if not 0 <= a['start'] < a['end'] <= b['start'] < b['end'] <= c['start'] < c['end'] <= duration:
+        return None
+    return {at-1: a, at: b, at+1: c}
+
+
 def localized_transplant(source: Path, generation: Path, transcriber, start: float, end: float,
                          source_text: str, edited_text: str, output: Path, *,
                          pad_pre: float = DEFAULT_PAD_PRE_SECONDS,
@@ -295,7 +314,8 @@ def localized_transplant(source: Path, generation: Path, transcriber, start: flo
                          crossfade_ms: int = DEFAULT_CROSSFADE_MS,
                          allow_borrowed_room: bool = False,
                          measured_span: list | None = None,
-                         reviewed_span: dict | None = None) -> dict:
+                         reviewed_span: dict | None = None,
+                         allow_local_donor: bool = False) -> dict:
     """Localized edit with a full-context donor.
 
     The generation is produced from the WHOLE clip (speaker context intact);
@@ -329,11 +349,18 @@ def localized_transplant(source: Path, generation: Path, transcriber, start: flo
     observed = transcriber(Path(generation))
     gen_words = _flat_word_tokens(observed)
     gen_tokens = [w['token'] for w in gen_words]
-    if gen_tokens != edited_tokens:
-        raise EditorError('transplant_generation_mismatch',
-                          'Generation transcript does not exactly match the edited text; no safe transplant span.')
     m = len(edited_tokens)
     duration = len(_read_mono(generation)) / SAMPLE_RATE
+    local_donor = False
+    if gen_tokens != edited_tokens:
+        mapped = None
+        if allow_local_donor and len(source_tokens) == m and m-suffix == prefix+1:
+            mapped = _unique_three_word_donor(gen_words, edited_tokens, prefix, duration)
+        if mapped is None:
+            raise EditorError('transplant_generation_mismatch',
+                              'Generation has neither the exact transcript nor a unique, timed, locally exact donor.')
+        local_donor = True
+        gen_words = mapped
     if m - suffix > prefix:
         g0 = max(0.0, gen_words[prefix]['start'] - pad_pre)
         g1 = min(duration, gen_words[m - suffix - 1]['end'] + pad_post)
@@ -431,8 +458,12 @@ def localized_transplant(source: Path, generation: Path, transcriber, start: flo
                 # word uniqueness. The reviewed acoustic bounds still apply.
                 s0i, s1i = prefix, prefix + len(changed_source)
             else:
+                if local_donor:
+                    raise EditorError('transplant_span_ambiguous', 'Local donor recovery requires exact source word alignment.')
                 s0i, s1i = _find_unique_span(stokens, changed_source, 'The changed source words')
             w0, w1 = source_words[s0i], source_words[s1i - 1]
+        if local_donor and (source_words is None or s0i == 0 or s1i >= len(source_words)):
+            raise EditorError('transplant_span_ambiguous', 'Local donor recovery requires measured source neighbors.')
         if w0['start'] < start - 0.05 or w1['end'] > end + 0.05:
             raise EditorError('transplant_span_ambiguous',
                               'Changed words are not inside the verified interval.')
@@ -555,7 +586,7 @@ def localized_transplant(source: Path, generation: Path, transcriber, start: flo
                     fitted = (cut0_e, cut1_e, p0, extra,
                               [round(p0 / SAMPLE_RATE, 3), round((p0 + cut_frames_e) / SAMPLE_RATE, 3)])
                     break
-            if fitted is None and source_words is None:
+            if fitted is None and source_words is None and not local_donor:
                 # Session-measured changed words may have a packed donor with no
                 # adjacent room. Reuse verified low-energy DONOR room only when
                 # bound neighbor limits are available. Spoken donor PCM is copied
@@ -569,7 +600,7 @@ def localized_transplant(source: Path, generation: Path, transcriber, start: flo
                         prefix, suffix, len(protected_words), m, start, end,
                         lo_f, min(hi_f, next_f), prev_f, w0f,
                         pad_pre, pad_post, crossfade, strict_outer_room=True)
-            if fitted is None and allow_borrowed_room and source_words is not None:
+            if fitted is None and allow_borrowed_room and source_words is not None and not local_donor:
                 # EXPERIMENTAL (unqualified): borrowed-room assembly for packed
                 # donors whose words fit lengthwise but carry no natural room
                 # tone. Word audio is never faded or clipped; padding is
@@ -664,6 +695,7 @@ def localized_transplant(source: Path, generation: Path, transcriber, start: flo
         raise EditorError('out_of_range_output', 'Transplant candidate exceeds full scale.')
     return {'method': 'localized_context_transplant',
             'generation_span_seconds': g_span,
+            'donor_alignment': 'unique_anchored_word' if local_donor else 'exact_full_transcript',
             'source_interval_seconds': [round(start, 3), round(end, 3)],
             'source_cut_seconds': [round(cut0 / SAMPLE_RATE, 3), round(cut1 / SAMPLE_RATE, 3)],
             'changed_source_words': ' '.join(source_tokens[prefix:len(source_tokens) - suffix]),
