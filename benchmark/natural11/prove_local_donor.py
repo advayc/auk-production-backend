@@ -8,7 +8,7 @@ import natural11 as n
 from auk_reliability.core import atomic_json, normalized_tokens, sha256_file
 from auk_reliability.remix import remix_aligned_bed
 
-CANDIDATE_SHA256 = "5f26c5b622c741a3b7df82b1f6081058671d1764a59b7fda0c0ad06eab03eacd"
+CANDIDATE_SHA256 = "6baacc12ac25f6e309eb0c31a8646464d1814896ec410f23088929b2a8128506"
 CASES = {"N03", "N04", "N05", "N08"}
 
 
