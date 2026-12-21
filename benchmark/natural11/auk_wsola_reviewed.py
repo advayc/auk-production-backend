@@ -76,7 +76,7 @@ def run(fixtures,out,case_ids,manifest_sha,gate,*,donors=None,generate=None,max_
             if review_h07_orthography:
                 if meta.get('suite')!='historical11' or case_ids!=['H07']:
                     raise ValueError('Orthographic review must be separate from the frozen scorer')
-                c=h07_case_view(c)
+                c=h07_case_view(c,hashlib.sha256(voice.astype('<i2').tobytes()).hexdigest())
                 r['raw_h07_asr']={}
                 def t(path):
                     observed=raw_transcriber(path)

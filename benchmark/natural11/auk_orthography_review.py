@@ -3,7 +3,7 @@ from auk_reliability.core import normalized_tokens
 from auk_reliability.transplant import _flat_word_tokens
 
 H07_SOURCE='3506b52f9a5179c5f04c622fddc01aa6f8f860a6f2046b5f0c8bafffacdf5253'
-H07_VOICE='ad6075bfe7d2b922dacee0ab5ed77cc5e570606c80111e0b0f40badb85541f48'
+H07_VOICE_PCM='4778d81a1133316be43e9401bd58253a56a1192070dfbbefa111d20fe65bba10'
 PREFIX='when the sunlight strikes raindrops in the air'.split()
 
 
@@ -36,9 +36,9 @@ def h07_transcript_view(observation):
             'words':words+[{'word':w['token'],'start':w['start'],'end':w['end']} for w in flat[i:]]}
 
 
-def h07_case_view(case):
+def h07_case_view(case, voice_pcm_sha256):
     if (case.get('id')!='H07' or case.get('source_sha256')!=H07_SOURCE or
-        case.get('files',{}).get('voice',{}).get('sha256')!=H07_VOICE or
+        voice_pcm_sha256!=H07_VOICE_PCM or
         case.get('source_token_index_0based')!=13 or case.get('context_token_range_0based')!=[11,16]):
         raise ValueError('Not the frozen H07 case')
     result=dict(case)

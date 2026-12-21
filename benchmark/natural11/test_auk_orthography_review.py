@@ -1,6 +1,6 @@
 import unittest
 from auk_orthography_review import (h07_transcript_view,h07_case_view,
-                                    h06_aux_transcript_view,H07_SOURCE,H07_VOICE)
+                                    h06_aux_transcript_view,H07_SOURCE,H07_VOICE_PCM)
 
 
 class TestOrthography(unittest.TestCase):
@@ -22,17 +22,19 @@ class TestOrthography(unittest.TestCase):
 
     def test_guard_frozen_hash_positions(self):
         p='When the sun light strikes rain drops in the air. They act as '
-        c={'id':'H07','source_sha256':H07_SOURCE,'files':{'voice':{'sha256':H07_VOICE}},
+        c={'id':'H07','source_sha256':H07_SOURCE,'files':{'voice':{'sha256':'independently-verified-in-fixture-report'}},
            'source_token_index_0based':13,'context_token_range_0based':[11,16],
            'source_transcript':p+'a prism and form a rainbow.',
            'expected_transcript':p+'one prism and form a rainbow.'}
-        self.assertEqual(h07_case_view(c)['source_token_index_0based'],11)
-        self.assertEqual(h07_case_view(c)['context_token_range_0based'],[9,14])
+        self.assertEqual(h07_case_view(c,H07_VOICE_PCM)['source_token_index_0based'],11)
+        self.assertEqual(h07_case_view(c,H07_VOICE_PCM)['context_token_range_0based'],[9,14])
         self.assertEqual(c['source_token_index_0based'],13)
         with self.assertRaises(ValueError):
-            h07_case_view({**c,'expected_transcript':p+'one prism and form one rainbow.'})
+            h07_case_view({**c,'expected_transcript':p+'one prism and form one rainbow.'},H07_VOICE_PCM)
         with self.assertRaises(ValueError):
-            h07_case_view({**c,'source_sha256':'wrong'})
+            h07_case_view({**c,'source_sha256':'wrong'},H07_VOICE_PCM)
+        with self.assertRaises(ValueError):
+            h07_case_view(c,'wrong PCM')
 
     def test_aux_exact_full_transcript(self):
         self.assertEqual(h06_aux_transcript_view(self.obs('As a school teacher he was an excellent coach.'))['text'],
