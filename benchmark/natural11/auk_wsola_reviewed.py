@@ -7,6 +7,8 @@ from scipy.io import wavfile
 from auk_donor_tokens import exact_context_guard
 from auk_anchored_wsola import fit_wsola, apply_seams
 from auk_reliability.core import normalized_tokens
+from auk_reliability.qa import SemanticQAGate
+from auk_orthography_review import h07_case_view,h07_transcript_view,h06_aux_transcript_view
 from auk_reliability.transplant import _flat_word_tokens
 from auk_reliability.remix import remix_aligned_bed
 import natural11 as n
@@ -40,7 +42,7 @@ def encode(a,b):ff(['-i',a,'-map_metadata','-1','-ar',48000,'-c:a','libmp3lame',
 def decode(a,b):ff(['-i',a,'-ar',24000,'-ac',1,'-c:a','pcm_s16le',b])
 def rms(a):return float(np.sqrt(np.mean(a.astype(float)**2)))
 
-def run(fixtures,out,case_ids,manifest_sha,gate,*,donors=None,generate=None,max_calls=0,reviewed_refs=None,allow_discarded_donor_mismatch=False):
+def run(fixtures,out,case_ids,manifest_sha,gate,*,donors=None,generate=None,max_calls=0,reviewed_refs=None,allow_discarded_donor_mismatch=False,review_h07_orthography=False):
     """generate(spec)->existing local WAV path. No default generation; max one call per row."""
     fixtures,out=Path(fixtures),Path(out)
     if not 0<=max_calls<=11 or (not generate and max_calls):
@@ -52,8 +54,8 @@ def run(fixtures,out,case_ids,manifest_sha,gate,*,donors=None,generate=None,max_
     if not 1<=len(case_ids)<=11 or len(set(case_ids))!=len(case_ids) or not set(case_ids)<=cases.keys():
         raise ValueError('Use one suite and a predeclared case list')
     out.mkdir(parents=True)
-    t=gate.transcriber; donors=donors or {}
-    if not t or not gate.speaker_verifier: raise ValueError('Pinned ASR and speaker QA both required')
+    raw_transcriber=gate.transcriber; donors=donors or {}
+    if not raw_transcriber or not gate.speaker_verifier: raise ValueError('Pinned ASR and speaker QA both required')
     report={'suite':meta.get('suite','natural11'),'manifest_sha256':manifest_sha,'human_listening':'unscored',
             'release_eligible':False,'model_calls':0,'cases':[]}
     def save():
@@ -70,6 +72,19 @@ def run(fixtures,out,case_ids,manifest_sha,gate,*,donors=None,generate=None,max_
             voice, bed0, original=(n.read_pcm(refs[k]) for k in ('voice','bed','original_mix'))
             if not len(voice)==len(bed0)==len(original)==c['frames'] or not np.array_equal(voice+bed0,original):
                 raise ValueError('Exact frozen stem identity failed')
+            check_gate=gate; t=raw_transcriber
+            if review_h07_orthography:
+                if meta.get('suite')!='historical11' or case_ids!=['H07']:
+                    raise ValueError('Orthographic review must be separate from the frozen scorer')
+                c=h07_case_view(c)
+                r['raw_h07_asr']={}
+                def t(path):
+                    observed=raw_transcriber(path)
+                    r['raw_h07_asr'][Path(path).name]=observed['text']
+                    return h07_transcript_view(observed)
+                check_gate=SemanticQAGate(t,gate.speaker_verifier,gate.speaker_threshold,gate.max_text_error)
+                r['score_scope']='H07-only orthographic adjudication; frozen strict score unchanged'
+                r['canonicalized_prefix_scope']='sun light/sunlight and rain drops/raindrops in the fixed first clause'
             if cid=='H08': raise ValueError('Frozen H08 canonical transcript not supported by this exact-source route')
             old,new,outer_before,outer_after,inner_before,inner_after,a,b=registered(c)
             observed=t(refs['voice']);r['source_asr']=observed['text']
@@ -97,7 +112,7 @@ def run(fixtures,out,case_ids,manifest_sha,gate,*,donors=None,generate=None,max_
                         raise ValueError('Registered reference exceeds time or disjointness bounds')
                     ref=folder/'same-speaker-reference.wav'
                     wavfile.write(ref,SR,v[s:e].astype(np.int16))
-                    if sha(ref)!=rr['wav_sha256'] or normalized_tokens(t(ref)['text'])!=normalized_tokens(rr['transcript']):
+                    if sha(ref)!=rr['wav_sha256'] or normalized_tokens(raw_transcriber(ref)['text'])!=normalized_tokens(rr['transcript']):
                         raise ValueError('Registered source crop failed hash or exact ASR')
                     ref_text=rr['transcript']
                     r['reference_proof']={'reference_route':rr['route'],'sha256':sha(ref),'samples':[s,e],'transcript':ref_text}
@@ -129,7 +144,17 @@ def run(fixtures,out,case_ids,manifest_sha,gate,*,donors=None,generate=None,max_
                     wanted=normalized_tokens(ref_text)
                     if not wanted or any(old[j:j+len(wanted)]==wanted for j in range(len(old)-len(wanted)+1)):
                         raise ValueError('Auxiliary transcript must be distinct')
-                    same=gate.check(refs['voice'],ref,{'expected_transcript':ref_text,'identity_required':True})
+                    auxgate=gate
+                    if rr.get('allow_h06_schoolteacher_split'):
+                        if (cid!='H06' or raw.name!='p351_033_mic1.flac' or
+                            rr['raw_sha256']!='f96c8f6cc43442572d2bb67e2e3af94d8cb58eb2e8d89ffbd7d2a8b25b11ceee' or
+                            normalized_tokens(ref_text)!='as a schoolteacher he was an excellent coach'.split()):
+                            raise ValueError('Auxiliary orthography exception scope mismatch')
+                        raw_aux=raw_transcriber(ref)
+                        r['auxiliary_raw_asr']=raw_aux['text']
+                        auxgate=SemanticQAGate(lambda _: h06_aux_transcript_view(raw_aux),
+                            gate.speaker_verifier,gate.speaker_threshold,gate.max_text_error)
+                    same=auxgate.check(refs['voice'],ref,{'expected_transcript':ref_text,'identity_required':True})
                     qa=same['checks']
                     if not same['automatic_pass'] or normalized_tokens(qa['transcript']['observed'])!=wanted or not qa['speaker']['passed']:
                         raise ValueError('Official auxiliary exact ASR/speaker gate failed')
@@ -184,7 +209,7 @@ def run(fixtures,out,case_ids,manifest_sha,gate,*,donors=None,generate=None,max_
                             encode(mix,mp3);decode(mp3,decoded)
                             row['integrity']=n.verify_output(refs,dry,mix,mp3,*bounds)
                             if not all(row['integrity'].values()):raise ValueError('Lossless bed/outside or MP3 integrity failed')
-                        result=gate.check(refs['voice'],p,plan); row[key+'_checks']=result['checks']
+                        result=check_gate.check(refs['voice'],p,plan); row[key+'_checks']=result['checks']
                         if not result['automatic_pass'] or normalized_tokens(result['checks']['transcript'].get('observed',''))!=new:
                             raise ValueError('Exact ASR or speaker QA failed on '+key)
                     row['technical_pass']=True

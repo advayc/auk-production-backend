@@ -12,21 +12,38 @@ REFERENCE_REGISTRY={'H03': {'route': 'exact_disjoint_same_recording', 'start': 1
 REFERENCE_REGISTRY['H11']={'route':'exact_short_outside_splice','start':14160,'end':52560,
                            'transcript':'he scored one goal and',
                            'wav_sha256':'ac7425330f08a15abe9ff0f5bc892dc8ac6e66cbeb1f5cd4829e3ba3bd4716ed'}
+REFERENCE_REGISTRY['H07']={'route':'exact_disjoint_same_recording','start':13440,'end':83520,
+                           'transcript':'when the sunlight strikes rain drops in the air',
+                           'wav_sha256':'d382c116d42440eb3bf700812a932942942b774670958dab6921c190d5651c88'}
+REFERENCE_REGISTRY['H06']={'route':'official_auxiliary','edition':'VCTK-0.92','doi':'10.7488/ds/2645',
+    'member':'wav48_silence_trimmed/p351/p351_033_mic1.flac','text_member':'txt/p351/p351_033.txt',
+    'raw_sha256':'f96c8f6cc43442572d2bb67e2e3af94d8cb58eb2e8d89ffbd7d2a8b25b11ceee',
+    'text_sha256':'ed35c772e266e33f898c4292187df872abeb69e887bda297d20f8bf1b7b540fb',
+    'pcm_sha256':'622475fa14ab2026e11b7deadb0bb0a2d434cbf40c67978eaec7ce22048d6801',
+    'transcript':'As a schoolteacher he was an excellent coach.','allow_h06_schoolteacher_split':True}
 
-def run_explicitly(*, approved_local_pilot=False, indexed_followup=False, reference_pin=None):
+
+def run_explicitly(*, approved_local_pilot=False, indexed_followup=False, orthographic_followup=False, reference_pin=None):
     if approved_local_pilot is not True:
         raise RuntimeError('Explicit opt-in required; never run this on production input.')
-    plan=({'historical11':['H02','H05','H09','H11']} if indexed_followup else CASE_PLAN)
+    if indexed_followup and orthographic_followup:
+        raise ValueError('Choose at most one cohort.')
+    indexed=indexed_followup or orthographic_followup
+    if orthographic_followup:
+        plan={'historical11':['H06'],'historical11_h07_orthographic_review':['H07']}
+    else:
+        plan=({'historical11':['H02','H05','H09','H11']} if indexed_followup else CASE_PLAN)
     max_calls=sum(map(len,plan.values()))
     research=reference_pin or RESEARCH_COMMIT
-    if indexed_followup and reference_pin is None:
+    if indexed and reference_pin is None:
         raise RuntimeError('An immutable indexed-reference commit is required.')
     print('Preregistered, independently reported pilot:', plan, 'max calls:',max_calls,flush=True)
     base=Path(tempfile.mkdtemp(prefix='auk-wsola-pilot-',dir='/content'))
     evidence=base/'evidence';evidence.mkdir()
     ctx={'__name__':'__main__'}
     status={'model_calls':0,'maximum_model_calls':max_calls,'cases':plan,
-            'human_listening':'unscored','release_eligible':False}
+            'human_listening':'unscored','release_eligible':False,
+            'orthographic_followup':orthographic_followup}
     proc=worker=None
     watchdog=threading.Timer(1800,runtime.unassign);watchdog.daemon=True;watchdog.start()
     def fetch(url):
@@ -38,6 +55,7 @@ def run_explicitly(*, approved_local_pilot=False, indexed_followup=False, refere
         return {'suite':report['suite'],'model_calls':report['model_calls'],'cases':[{
             'case':r['case'],'technical_pass':r['technical_pass'],'source_asr':r.get('source_asr'),'reference_proof':r.get('reference_proof'),
             'original_mp3_asr':r.get('no_op_asr'),'donor_asr':r.get('donor_asr'),
+            'score_scope':r.get('score_scope'),'auxiliary_raw_asr':r.get('auxiliary_raw_asr'),'raw_h07_asr':r.get('raw_h07_asr'),
             'reason':r.get('reason'),'donor_request':r.get('donor_request'),'donor_sha256':r.get('donor_sha256'),
             'source_samples':r.get('source_samples'),'donor_samples':r.get('donor_samples'),
             'candidates':[{'fade_ms':c['fade_ms'],'technical_pass':c['technical_pass'],
@@ -61,7 +79,7 @@ def run_explicitly(*, approved_local_pilot=False, indexed_followup=False, refere
         for pin,paths in (
             (BENCH_PIN,['natural11.py','historical11.py','fixtures/natural11.json','fixtures/historical_function_words.json']),
             (research, ['auk_wsola_reviewed.py','auk_anchored_wsola.py','reference_fetch.py'] +
-             (['auk_donor_tokens.py','fixtures/auk_auxiliary_zip_members.json'] if indexed_followup else [])),
+             (['auk_donor_tokens.py','auk_orthography_review.py','fixtures/auk_auxiliary_zip_members.json'] if indexed else [])),
         ):
             subprocess.run(['git','-C',str(repo),'fetch','--quiet',remote,pin],check=True,timeout=90)
             for rel in paths:
@@ -80,11 +98,14 @@ def run_explicitly(*, approved_local_pilot=False, indexed_followup=False, refere
         for name,location in [('natural11',natural),('historical11',historical)]:
             shutil.copy2(location/'natural11.json',evidence/f'{name}-verified-fixtures.json')
         registrations={k:v for k,v in REFERENCE_REGISTRY.items() if v['route']=='exact_disjoint_same_recording'}
-        if indexed_followup:
+        if indexed:
             index=json.loads((base/'fixtures/auk_auxiliary_zip_members.json').read_bytes())
-            registrations=stage({k:REFERENCE_REGISTRY[k] for k in plan['historical11']},
-                                base/'official-auxiliary',pinned_members=index)
-            print('Three exact auxiliary references staged; one short same-file reference will be gated on use.',flush=True)
+            selected={k:REFERENCE_REGISTRY[k] for v in plan.values() for k in v}
+            required={row[k] for row in selected.values() if row['route']=='official_auxiliary'
+                      for k in ('member','text_member')}
+            registrations=stage(selected,base/'official-auxiliary',
+                                pinned_members={k:index[k] for k in required})
+            print('Indexed licensed auxiliary references staged before model launch.',flush=True)
         else:
             try:
                 registrations=stage(REFERENCE_REGISTRY,base/'official-auxiliary')
@@ -131,10 +152,12 @@ def run_explicitly(*, approved_local_pilot=False, indexed_followup=False, refere
                 except OSError:pass
                 time.sleep(.5)
             else:raise TimeoutError('Native server not ready in 180 seconds')
-            for name,location in [('historical11',historical),('natural11',natural)]:
-                if name not in plan:continue
+            for name in plan:
+                location=natural if name=='natural11' else historical
                 sha=hashlib.sha256((location/'natural11.json').read_bytes()).hexdigest()
-                result=run(location,evidence/name,plan[name],sha,worker.gate,generate=generate,max_calls=len(plan[name]),reviewed_refs=registrations)
+                opts={'review_h07_orthography':True} if name=='historical11_h07_orthographic_review' else {}
+                result=run(location,evidence/name,plan[name],sha,worker.gate,generate=generate,
+                           max_calls=len(plan[name]),reviewed_refs=registrations,**opts)
                 status[name]=summary(result)
                 print(name,json.dumps(status[name],indent=2),flush=True)
     except Exception as exc:
