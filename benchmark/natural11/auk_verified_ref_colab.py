@@ -9,16 +9,23 @@ BENCH_PIN='273d9e8ff97f27626f51adf26d347b356a956779'
 RAW=f'https://raw.githubusercontent.com/advayc/auk-production-backend/{BENCH_PIN}'
 CASE_PLAN={'historical11':['H03','H04','H02','H05','H09'],'natural11':['N05']}
 REFERENCE_REGISTRY={'H03': {'route': 'exact_disjoint_same_recording', 'start': 14160, 'end': 83760, 'transcript': 'the greeks used to imagine that it was a sign from the gods', 'wav_sha256': 'f13f4485bbc1147ca3d6eebae7d54019d8e613c36c18a35c0095aa139dd0aeb3'}, 'H04': {'route': 'exact_disjoint_same_recording', 'start': 9600, 'end': 84480, 'transcript': 'the greeks used to imagine that it was a sign from the gods', 'wav_sha256': '115c920237aef6fd927f3028cb7cb5dfc63ac32dbd8a8d1e60e6eb4bfdfbe471'}, 'N05': {'route': 'exact_disjoint_same_recording', 'start': 52800, 'end': 125280, 'transcript': 'his reach his friends say he is looking for the pot of gold at the', 'wav_sha256': 'adeb34376cc89f2ec5984b5553ad36a10196b6dd9f9b025c33fefbeed75babce'}, 'H02': {'route': 'official_auxiliary', 'edition': 'VCTK-0.92', 'doi': '10.7488/ds/2645', 'member': 'wav48_silence_trimmed/p300/p300_029_mic1.flac', 'text_member': 'txt/p300/p300_029.txt', 'raw_sha256': '4305b2923e70f5672cf9241c37e789fa0b5123e9534785def7c9340fae46b1e1', 'text_sha256': 'bdfd36e16e85e8264803cfa006dff531131f845915232d8adabf2a8a20e7d24c', 'pcm_sha256': '446e92c961defeb5e88c74db9792da1e937d131f36efa0fed9936d02a7107327', 'transcript': 'Of course, this is nice to hear.'}, 'H05': {'route': 'official_auxiliary', 'edition': 'VCTK-0.92', 'doi': '10.7488/ds/2645', 'member': 'wav48_silence_trimmed/p317/p317_026_mic1.flac', 'text_member': 'txt/p317/p317_026.txt', 'raw_sha256': 'e7838771c16d7e011876615b3a09ee0b65e0e9b18a3d4ac3c8138c2d1783fba4', 'text_sha256': 'bcd7030c367fb2e0fd04f5a251aa98a5800062d609d520a1f2e13cd697435836', 'pcm_sha256': '8d0e5c8e66794124d844f202ae100656005d7c40eb214a790474c1454a1c3bc0', 'transcript': 'There was a fine line to tread.'}, 'H09': {'route': 'official_auxiliary', 'edition': 'VCTK-0.92', 'doi': '10.7488/ds/2645', 'member': 'wav48_silence_trimmed/p376/p376_031_mic2.flac', 'text_member': 'txt/p376/p376_031.txt', 'raw_sha256': '02035b19cff773ad1b9d0d345cca36255c7f8bac429d1c4dc8e050e2dc424109', 'text_sha256': '3c9489da835736deba88c6039804a4c183f96d4badf979a7ab10d9ba7aeca37c', 'pcm_sha256': '37265041ac79800fd6a5e518eb6ddf256129e59a4cddcb76d417033627fd9d94', 'transcript': 'They have done nothing of the sort.'}}
-MAX_CALLS=6
+REFERENCE_REGISTRY['H11']={'route':'exact_short_outside_splice','start':14160,'end':52560,
+                           'transcript':'he scored one goal and',
+                           'wav_sha256':'ac7425330f08a15abe9ff0f5bc892dc8ac6e66cbeb1f5cd4829e3ba3bd4716ed'}
 
-def run_explicitly(*, approved_local_pilot=False):
+def run_explicitly(*, approved_local_pilot=False, indexed_followup=False, reference_pin=None):
     if approved_local_pilot is not True:
         raise RuntimeError('Explicit opt-in required; never run this on production input.')
-    print('Preregistered, independently reported pilot:', CASE_PLAN, 'max calls:',MAX_CALLS,flush=True)
+    plan=({'historical11':['H02','H05','H09','H11']} if indexed_followup else CASE_PLAN)
+    max_calls=sum(map(len,plan.values()))
+    research=reference_pin or RESEARCH_COMMIT
+    if indexed_followup and reference_pin is None:
+        raise RuntimeError('An immutable indexed-reference commit is required.')
+    print('Preregistered, independently reported pilot:', plan, 'max calls:',max_calls,flush=True)
     base=Path(tempfile.mkdtemp(prefix='auk-wsola-pilot-',dir='/content'))
     evidence=base/'evidence';evidence.mkdir()
     ctx={'__name__':'__main__'}
-    status={'model_calls':0,'maximum_model_calls':MAX_CALLS,'cases':CASE_PLAN,
+    status={'model_calls':0,'maximum_model_calls':max_calls,'cases':plan,
             'human_listening':'unscored','release_eligible':False}
     proc=worker=None
     watchdog=threading.Timer(1800,runtime.unassign);watchdog.daemon=True;watchdog.start()
@@ -53,7 +60,8 @@ def run_explicitly(*, approved_local_pilot=False):
         worker=ctx['AUK_WORKER'];repo=Path(ctx['REPO_DIR']);remote=ctx['BACKEND_REPO']
         for pin,paths in (
             (BENCH_PIN,['natural11.py','historical11.py','fixtures/natural11.json','fixtures/historical_function_words.json']),
-            (RESEARCH_COMMIT,['auk_wsola_reviewed.py','auk_anchored_wsola.py','reference_fetch.py']),
+            (research, ['auk_wsola_reviewed.py','auk_anchored_wsola.py','reference_fetch.py'] +
+             (['auk_donor_tokens.py','fixtures/auk_auxiliary_zip_members.json'] if indexed_followup else [])),
         ):
             subprocess.run(['git','-C',str(repo),'fetch','--quiet',remote,pin],check=True,timeout=90)
             for rel in paths:
@@ -72,11 +80,17 @@ def run_explicitly(*, approved_local_pilot=False):
         for name,location in [('natural11',natural),('historical11',historical)]:
             shutil.copy2(location/'natural11.json',evidence/f'{name}-verified-fixtures.json')
         registrations={k:v for k,v in REFERENCE_REGISTRY.items() if v['route']=='exact_disjoint_same_recording'}
-        try:
-            registrations=stage(REFERENCE_REGISTRY,base/'official-auxiliary')
-        except Exception as exc:
-            status['auxiliary_stage_error']=repr(exc)
-            print('Official auxiliary unavailable; self-contained cases remain eligible',flush=True)
+        if indexed_followup:
+            index=json.loads((base/'fixtures/auk_auxiliary_zip_members.json').read_bytes())
+            registrations=stage({k:REFERENCE_REGISTRY[k] for k in plan['historical11']},
+                                base/'official-auxiliary',pinned_members=index)
+            print('Three exact auxiliary references staged; one short same-file reference will be gated on use.',flush=True)
+        else:
+            try:
+                registrations=stage(REFERENCE_REGISTRY,base/'official-auxiliary')
+            except Exception as exc:
+                status['auxiliary_stage_error']=repr(exc)
+                print('Official auxiliary unavailable; self-contained cases remain eligible',flush=True)
         adapter=worker.adapter
         if adapter.process is not None and adapter.process.poll() is None:
             raise RuntimeError('Another model owns the GPU')
@@ -99,7 +113,7 @@ def run_explicitly(*, approved_local_pilot=False):
         attempted=[]
         def generate(spec):
             # Same .18s generation headroom as N03; fit gates still use measured spoken support.
-            if spec['case_id'] in attempted or len(attempted)>=MAX_CALLS:
+            if spec['case_id'] in attempted or len(attempted)>=max_calls:
                 raise RuntimeError('Pilot model budget exhausted')
             spec['target_seconds']+=.18
             attempted.append(spec['case_id']);status['model_calls']=len(attempted)
@@ -118,8 +132,9 @@ def run_explicitly(*, approved_local_pilot=False):
                 time.sleep(.5)
             else:raise TimeoutError('Native server not ready in 180 seconds')
             for name,location in [('historical11',historical),('natural11',natural)]:
+                if name not in plan:continue
                 sha=hashlib.sha256((location/'natural11.json').read_bytes()).hexdigest()
-                result=run(location,evidence/name,CASE_PLAN[name],sha,worker.gate,generate=generate,max_calls=len(CASE_PLAN[name]),reviewed_refs=registrations)
+                result=run(location,evidence/name,plan[name],sha,worker.gate,generate=generate,max_calls=len(plan[name]),reviewed_refs=registrations)
                 status[name]=summary(result)
                 print(name,json.dumps(status[name],indent=2),flush=True)
     except Exception as exc:
@@ -138,7 +153,7 @@ def run_explicitly(*, approved_local_pilot=False):
         print('PILOT SUMMARY',json.dumps(status,indent=2),flush=True)
         finish=threading.Timer(240,runtime.unassign);finish.daemon=True;finish.start()
         # Emit only the authorized notebook's local research evidence. No external audio uploads.
-        for name,case_ids in CASE_PLAN.items():
+        for name,case_ids in plan.items():
             results={x['case']:x for x in status.get(name,{}).get('cases',[])}
             for cid in case_ids:
                 row=results.get(cid)

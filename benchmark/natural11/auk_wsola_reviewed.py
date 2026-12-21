@@ -4,6 +4,7 @@ from pathlib import Path
 import numpy as np
 from scipy.io import wavfile
 
+from auk_donor_tokens import exact_context_guard
 from auk_anchored_wsola import fit_wsola, apply_seams
 from auk_reliability.core import normalized_tokens
 from auk_reliability.transplant import _flat_word_tokens
@@ -39,7 +40,7 @@ def encode(a,b):ff(['-i',a,'-map_metadata','-1','-ar',48000,'-c:a','libmp3lame',
 def decode(a,b):ff(['-i',a,'-ar',24000,'-ac',1,'-c:a','pcm_s16le',b])
 def rms(a):return float(np.sqrt(np.mean(a.astype(float)**2)))
 
-def run(fixtures,out,case_ids,manifest_sha,gate,*,donors=None,generate=None,max_calls=0,reviewed_refs=None):
+def run(fixtures,out,case_ids,manifest_sha,gate,*,donors=None,generate=None,max_calls=0,reviewed_refs=None,allow_discarded_donor_mismatch=False):
     """generate(spec)->existing local WAV path. No default generation; max one call per row."""
     fixtures,out=Path(fixtures),Path(out)
     if not 0<=max_calls<=11 or (not generate and max_calls):
@@ -88,16 +89,26 @@ def run(fixtures,out,case_ids,manifest_sha,gate,*,donors=None,generate=None,max_
                 if not generate or report['model_calls']>=max_calls: raise ValueError('No donor and no available explicit generation budget')
                 rr=(reviewed_refs or {}).get(cid)
                 if not rr:raise ValueError('No preregistered CPU-exact reference for this case')
-                if rr['route']=='exact_disjoint_same_recording':
+                if rr['route'] in ('exact_disjoint_same_recording','exact_short_outside_splice'):
                     s,e=rr['start'],rr['end']
-                    if not (0<=s<e<=outer_l or outer_h<=s<e<=len(v)) or not 2*SR<=e-s<=5*SR:
-                        raise ValueError('Registered reference is not disjoint or 2–5 seconds')
+                    short=rr['route']=='exact_short_outside_splice'
+                    left,right,minimum=(lo,hi,round(1.5*SR)) if short else (outer_l,outer_h,2*SR)
+                    if not (0<=s<e<=left or right<=s<e<=len(v)) or not minimum<=e-s<=5*SR:
+                        raise ValueError('Registered reference exceeds time or disjointness bounds')
                     ref=folder/'same-speaker-reference.wav'
                     wavfile.write(ref,SR,v[s:e].astype(np.int16))
                     if sha(ref)!=rr['wav_sha256'] or normalized_tokens(t(ref)['text'])!=normalized_tokens(rr['transcript']):
                         raise ValueError('Registered source crop failed hash or exact ASR')
                     ref_text=rr['transcript']
                     r['reference_proof']={'reference_route':rr['route'],'sha256':sha(ref),'samples':[s,e],'transcript':ref_text}
+                    if short:
+                        rtokens=normalized_tokens(ref_text)
+                        if c['old'] in rtokens or c['new'] in rtokens:
+                            raise ValueError('Short reference must exclude old and new target words')
+                        vqa=gate.check(refs['voice'],ref,{'expected_transcript':ref_text,'identity_required':True})
+                        if not vqa['automatic_pass'] or not vqa['checks']['speaker']['passed']:
+                            raise ValueError('Short reference speaker verification failed')
+                        r['reference_proof']['speaker']=vqa['checks']['speaker']
                 elif rr['route']=='official_auxiliary':
                     if rr['edition']!='VCTK-0.92' or rr['doi']!='10.7488/ds/2645':
                         raise ValueError('Unapproved auxiliary data source')
@@ -133,13 +144,26 @@ def run(fixtures,out,case_ids,manifest_sha,gate,*,donors=None,generate=None,max_
                 donor=generate(spec)
             donor=Path(donor);r['donor_sha256']=sha(donor)
             d=n.read_pcm(donor); obs=t(donor);r['donor_asr']=obs['text']
-            if normalized_tokens(obs['text'])!=outer_after:raise ValueError('Whole donor did not say exact requested context')
+            tokens=normalized_tokens(obs['text'])
             dw=_flat_word_tokens(obs)
-            if [w["token"] for w in dw]!=outer_after:raise ValueError("Timed donor words do not exactly match frozen context")
+            if [w["token"] for w in dw]!=tokens:raise ValueError("Timed donor words do not exactly match donor ASR")
+            if tokens!=outer_after:
+                guard=exact_context_guard(outer_after,tokens,inner_after) if allow_discarded_donor_mismatch else None
+                if not guard:
+                    raise ValueError('Whole donor did not say exact requested context')
+                r['donor_guard_tokens']=guard
             d0,d1=locate(dw,inner_after)
             if not 0<=d0<d1<=len(d):raise ValueError('Donor timing outside waveform')
-            fit=fit_wsola(d[d0:d1],hi-lo); level=min(1.,rms(v[lo:hi])/max(1.,rms(fit)))
             r.update(source_samples=[lo,hi],donor_samples=[d0,d1],tempo_ratio=(d1-d0)/(hi-lo))
+            if r.get('donor_guard_tokens'):
+                g0,g1=locate(dw,r['donor_guard_tokens'])
+                if not 0<=g0<=d0<d1<=g1<=len(d):raise ValueError('Donor audit bounds invalid')
+                inner_wav=folder/'donor-inner-audit.wav'
+                wavfile.write(inner_wav,SR,d[g0:g1].astype(np.int16))
+                r['donor_guard_asr']=t(inner_wav)['text']
+                if normalized_tokens(r['donor_guard_asr'])!=r['donor_guard_tokens']:
+                    raise ValueError('Isolated guarded donor crop did not say the exact anchored phrase')
+            fit=fit_wsola(d[d0:d1],hi-lo); level=min(1.,rms(v[lo:hi])/max(1.,rms(fit)))
             bounds=[math.nextafter(q/SR,math.inf) for q in (lo,hi)]
             plan={'expected_transcript':c['expected_transcript'],'identity_required':True}
             for ms in (6,12):

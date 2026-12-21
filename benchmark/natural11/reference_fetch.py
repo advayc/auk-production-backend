@@ -1,5 +1,6 @@
 """Stage exact preregistered external data by bounded ranges; no upload."""
-import hashlib,io,json,struct,subprocess,threading,urllib.request,zipfile,zlib
+import hashlib,io,json,struct,subprocess,urllib.request,zipfile,zlib
+from types import SimpleNamespace
 from pathlib import Path
 URL='https://datashare.ed.ac.uk/server/api/core/bitstreams/535f4286-e54c-4038-838c-a02285e32cb2/content'
 SIZE=11747302977
@@ -40,13 +41,23 @@ def member(a,m):
     else:ensure(codec==zipfile.ZIP_STORED,'unexpected compression')
     ensure(len(d)==m.file_size and zlib.crc32(d)==m.CRC,'bad member checksum')
     return d
-def stage(registrations,root):
+def stage(registrations,root,*,pinned_members=None):
     root=Path(root);root.mkdir(parents=True,exist_ok=True)
     reg={k:dict(v) for k,v in registrations.items()}
     extra=[r for r in reg.values() if r['route']=='official_auxiliary']
     if not extra:return reg
     archive=RangeArchive()
-    with zipfile.ZipFile(archive) as z: metas={i.filename:i for i in z.infolist()}
+    if pinned_members is None:
+        with zipfile.ZipFile(archive) as z: metas={i.filename:i for i in z.infolist()}
+    else:
+        needed={row[k] for row in extra for k in ('member','text_member')}
+        ensure(set(pinned_members)==needed,'pinned range member set mismatch')
+        keys={'header_offset','file_size','compress_size','compress_type','CRC'}
+        metas={}
+        for name, meta in pinned_members.items():
+            ensure(set(meta)==keys and all(type(x) is int and x>=0 for x in meta.values()),
+                   'invalid pinned archive member')
+            metas[name]=SimpleNamespace(filename=name,**meta)
     results={}
     for r in extra:
         mid=r['member']

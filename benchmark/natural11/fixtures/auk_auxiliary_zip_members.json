@@ -1,0 +1,44 @@
+{
+  "txt/p300/p300_029.txt": {
+    "CRC": 240143692,
+    "compress_size": 33,
+    "compress_type": 8,
+    "file_size": 33,
+    "header_offset": 2385725
+  },
+  "txt/p317/p317_026.txt": {
+    "CRC": 3645388585,
+    "compress_size": 31,
+    "compress_type": 8,
+    "file_size": 32,
+    "header_offset": 2269386
+  },
+  "txt/p376/p376_031.txt": {
+    "CRC": 3853651413,
+    "compress_size": 37,
+    "compress_type": 8,
+    "file_size": 35,
+    "header_offset": 4508628
+  },
+  "wav48_silence_trimmed/p300/p300_029_mic1.flac": {
+    "CRC": 719030597,
+    "compress_size": 158028,
+    "compress_type": 8,
+    "file_size": 158095,
+    "header_offset": 6104146028
+  },
+  "wav48_silence_trimmed/p317/p317_026_mic1.flac": {
+    "CRC": 3236584286,
+    "compress_size": 107594,
+    "compress_type": 8,
+    "file_size": 107583,
+    "header_offset": 5827275443
+  },
+  "wav48_silence_trimmed/p376/p376_031_mic2.flac": {
+    "CRC": 3272276579,
+    "compress_size": 83589,
+    "compress_type": 8,
+    "file_size": 83826,
+    "header_offset": 11545304126
+  }
+}
