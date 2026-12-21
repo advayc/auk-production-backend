@@ -74,3 +74,39 @@ def stage(registrations,root,*,pinned_members=None):
             results[mid]={'raw':str(raw),'wav':str(wav)}
         r.update(results[mid])
     return reg
+
+def stage_bundle(registrations, root, bundle, bundle_sha256):
+    """Verify only checksum-registered corpus members from an explicit private upload."""
+    import wave
+    bundle=Path(bundle)
+    ensure(bundle.is_file() and 0<bundle.stat().st_size<=2_000_000,'invalid reference bundle size')
+    payload=bundle.read_bytes()
+    ensure(sha(payload)==bundle_sha256,'unexpected reference bundle digest')
+    with zipfile.ZipFile(io.BytesIO(payload)) as z:
+        root=Path(root);root.mkdir(parents=True,exist_ok=True)
+        reg={cid:dict(row) for cid,row in registrations.items()}
+        extra=[row for row in reg.values() if row['route']=='official_auxiliary']
+        needed={'ATTRIBUTION.txt'}
+        for row in extra:
+            raw=Path(row['member']).name
+            needed.update((raw,Path(row['text_member']).name,Path(raw).with_suffix('.wav').name))
+        names=z.namelist()
+        ensure(len(names)==len(set(names)) and set(names)==needed,'reference bundle contents differ')
+        ensure(all(0<x.file_size<1_000_000 and not x.flag_bits&1 for x in z.infolist()),
+               'invalid reference bundle member')
+        for row in extra:
+            raw_name=Path(row['member']).name
+            wav_name=Path(raw_name).with_suffix('.wav').name
+            raw=z.read(raw_name);txt=z.read(Path(row['text_member']).name);wav=z.read(wav_name)
+            ensure(sha(raw)==row['raw_sha256'] and sha(txt)==row['text_sha256'],'wrong auxiliary recording or text')
+            ensure(txt.decode('utf-8-sig').strip()==row['transcript'],'wrong auxiliary transcript')
+            with wave.open(io.BytesIO(wav),'rb') as f:
+                ensure(f.getframerate()==24000 and f.getnchannels()==1 and f.getsampwidth()==2
+                       and 48000<=f.getnframes()<=120000,'wrong PCM format or duration')
+                pcm=f.readframes(f.getnframes())
+            ensure(sha(pcm)==row['pcm_sha256'],'auxiliary PCM SHA mismatch')
+            raw_path=root/raw_name;wav_path=root/wav_name
+            with raw_path.open('xb') as f:f.write(raw)
+            with wav_path.open('xb') as f:f.write(wav)
+            row.update(raw=str(raw_path),wav=str(wav_path))
+        return reg

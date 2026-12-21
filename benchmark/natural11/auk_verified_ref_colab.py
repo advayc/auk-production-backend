@@ -7,6 +7,7 @@ from IPython.display import Audio, display
 RESEARCH_COMMIT='f228055c7e3709f0bc1caf7211a9eca3cb84e670'
 BENCH_PIN='273d9e8ff97f27626f51adf26d347b356a956779'
 RAW=f'https://raw.githubusercontent.com/advayc/auk-production-backend/{BENCH_PIN}'
+UPLOAD_SHA='7a74cb264a78fe46b97c31dca13277c51f4471b80b0a8e84a45642a4b8e047f3'
 CASE_PLAN={'historical11':['H03','H04','H02','H05','H09'],'natural11':['N05']}
 REFERENCE_REGISTRY={'H03': {'route': 'exact_disjoint_same_recording', 'start': 14160, 'end': 83760, 'transcript': 'the greeks used to imagine that it was a sign from the gods', 'wav_sha256': 'f13f4485bbc1147ca3d6eebae7d54019d8e613c36c18a35c0095aa139dd0aeb3'}, 'H04': {'route': 'exact_disjoint_same_recording', 'start': 9600, 'end': 84480, 'transcript': 'the greeks used to imagine that it was a sign from the gods', 'wav_sha256': '115c920237aef6fd927f3028cb7cb5dfc63ac32dbd8a8d1e60e6eb4bfdfbe471'}, 'N05': {'route': 'exact_disjoint_same_recording', 'start': 52800, 'end': 125280, 'transcript': 'his reach his friends say he is looking for the pot of gold at the', 'wav_sha256': 'adeb34376cc89f2ec5984b5553ad36a10196b6dd9f9b025c33fefbeed75babce'}, 'H02': {'route': 'official_auxiliary', 'edition': 'VCTK-0.92', 'doi': '10.7488/ds/2645', 'member': 'wav48_silence_trimmed/p300/p300_029_mic1.flac', 'text_member': 'txt/p300/p300_029.txt', 'raw_sha256': '4305b2923e70f5672cf9241c37e789fa0b5123e9534785def7c9340fae46b1e1', 'text_sha256': 'bdfd36e16e85e8264803cfa006dff531131f845915232d8adabf2a8a20e7d24c', 'pcm_sha256': '446e92c961defeb5e88c74db9792da1e937d131f36efa0fed9936d02a7107327', 'transcript': 'Of course, this is nice to hear.'}, 'H05': {'route': 'official_auxiliary', 'edition': 'VCTK-0.92', 'doi': '10.7488/ds/2645', 'member': 'wav48_silence_trimmed/p317/p317_026_mic1.flac', 'text_member': 'txt/p317/p317_026.txt', 'raw_sha256': 'e7838771c16d7e011876615b3a09ee0b65e0e9b18a3d4ac3c8138c2d1783fba4', 'text_sha256': 'bcd7030c367fb2e0fd04f5a251aa98a5800062d609d520a1f2e13cd697435836', 'pcm_sha256': '8d0e5c8e66794124d844f202ae100656005d7c40eb214a790474c1454a1c3bc0', 'transcript': 'There was a fine line to tread.'}, 'H09': {'route': 'official_auxiliary', 'edition': 'VCTK-0.92', 'doi': '10.7488/ds/2645', 'member': 'wav48_silence_trimmed/p376/p376_031_mic2.flac', 'text_member': 'txt/p376/p376_031.txt', 'raw_sha256': '02035b19cff773ad1b9d0d345cca36255c7f8bac429d1c4dc8e050e2dc424109', 'text_sha256': '3c9489da835736deba88c6039804a4c183f96d4badf979a7ab10d9ba7aeca37c', 'pcm_sha256': '37265041ac79800fd6a5e518eb6ddf256129e59a4cddcb76d417033627fd9d94', 'transcript': 'They have done nothing of the sort.'}}
 REFERENCE_REGISTRY['H11']={'route':'exact_short_outside_splice','start':14160,'end':52560,
@@ -23,13 +24,19 @@ REFERENCE_REGISTRY['H06']={'route':'official_auxiliary','edition':'VCTK-0.92','d
     'transcript':'As a schoolteacher he was an excellent coach.','allow_h06_schoolteacher_split':True}
 
 
-def run_explicitly(*, approved_local_pilot=False, indexed_followup=False, orthographic_followup=False, reference_pin=None):
+def run_explicitly(*, approved_local_pilot=False, indexed_followup=False, orthographic_followup=False, reference_pin=None, private_reference_bundle=None):
     if approved_local_pilot is not True:
         raise RuntimeError('Explicit opt-in required; never run this on production input.')
-    if indexed_followup and orthographic_followup:
+    uploaded=private_reference_bundle is not None
+    if sum(map(bool,(indexed_followup,orthographic_followup,uploaded)))>1:
         raise ValueError('Choose at most one cohort.')
-    indexed=indexed_followup or orthographic_followup
-    if orthographic_followup:
+    indexed=indexed_followup or orthographic_followup or uploaded
+    if uploaded:
+        p=Path(private_reference_bundle)
+        if not p.is_file() or not 0<p.stat().st_size<=2_000_000:
+            raise ValueError('Reference bundle is missing or too large')
+        plan={'historical11':['H02','H05','H09','H11','H06'],'historical11_h07_orthographic_review':['H07']}
+    elif orthographic_followup:
         plan={'historical11':['H06'],'historical11_h07_orthographic_review':['H07']}
     else:
         plan=({'historical11':['H02','H05','H09','H11']} if indexed_followup else CASE_PLAN)
@@ -37,13 +44,15 @@ def run_explicitly(*, approved_local_pilot=False, indexed_followup=False, orthog
     research=reference_pin or RESEARCH_COMMIT
     if indexed and reference_pin is None:
         raise RuntimeError('An immutable indexed-reference commit is required.')
+    if uploaded and hashlib.sha256(p.read_bytes()).hexdigest()!=UPLOAD_SHA:
+        raise ValueError('Private reference bundle does not match its pinned checksum')
     print('Preregistered, independently reported pilot:', plan, 'max calls:',max_calls,flush=True)
     base=Path(tempfile.mkdtemp(prefix='auk-wsola-pilot-',dir='/content'))
     evidence=base/'evidence';evidence.mkdir()
     ctx={'__name__':'__main__'}
     status={'model_calls':0,'maximum_model_calls':max_calls,'cases':plan,
             'human_listening':'unscored','release_eligible':False,
-            'orthographic_followup':orthographic_followup}
+            'orthographic_followup':orthographic_followup or uploaded,'private_bundle_staging':uploaded}
     proc=worker=None
     watchdog=threading.Timer(1800,runtime.unassign);watchdog.daemon=True;watchdog.start()
     def fetch(url):
@@ -91,6 +100,8 @@ def run_explicitly(*, approved_local_pilot=False, indexed_followup=False, orthog
         import historical11 as h
         from auk_wsola_reviewed import run,local_native
         from reference_fetch import stage
+        if uploaded:
+            from reference_fetch import stage_bundle
         from auk_reliability.core import PROFILE_FILES, SHARED_FILES
         natural=base/'natural';historical=base/'historical'
         status['fixture_builds']={'natural11':n.build(repo,natural),'historical11':h.build(repo,historical)}
@@ -98,7 +109,11 @@ def run_explicitly(*, approved_local_pilot=False, indexed_followup=False, orthog
         for name,location in [('natural11',natural),('historical11',historical)]:
             shutil.copy2(location/'natural11.json',evidence/f'{name}-verified-fixtures.json')
         registrations={k:v for k,v in REFERENCE_REGISTRY.items() if v['route']=='exact_disjoint_same_recording'}
-        if indexed:
+        if uploaded:
+            selected={k:REFERENCE_REGISTRY[k] for v in plan.values() for k in v}
+            registrations=stage_bundle(selected,base/'official-auxiliary',p,UPLOAD_SHA)
+            print('Private upload verified: all four corpus references matched pinned audio and text.',flush=True)
+        elif indexed:
             index=json.loads((base/'fixtures/auk_auxiliary_zip_members.json').read_bytes())
             selected={k:REFERENCE_REGISTRY[k] for v in plan.values() for k in v}
             required={row[k] for row in selected.values() if row['route']=='official_auxiliary'
