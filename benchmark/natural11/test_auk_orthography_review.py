@@ -1,4 +1,6 @@
 import unittest
+import numpy as np
+from auk_anchored_wsola import fit_wsola
 from auk_orthography_review import (h07_transcript_view,h07_case_view,
                                     h06_aux_transcript_view,H07_SOURCE,H07_VOICE_PCM)
 
@@ -41,3 +43,14 @@ class TestOrthography(unittest.TestCase):
                          'as a schoolteacher he was an excellent coach')
         changed=self.obs('As a school teacher she was an excellent coach.')
         self.assertIs(h06_aux_transcript_view(changed),changed)
+
+class TestWiderTempo(unittest.TestCase):
+    def test_opt_in_only_and_exact_frames(self):
+        vals=np.sin(np.arange(7776)*2*np.pi/121)*1000
+        with self.assertRaises(ValueError):
+            fit_wsola(vals,10000)
+        out=fit_wsola(vals,10000,research_wider_ratio=True)
+        self.assertEqual(len(out),10000)
+        self.assertTrue(np.isfinite(out).all())
+        with self.assertRaises(ValueError):
+            fit_wsola(vals,11000,research_wider_ratio=True)

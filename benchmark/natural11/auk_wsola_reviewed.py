@@ -42,7 +42,7 @@ def encode(a,b):ff(['-i',a,'-map_metadata','-1','-ar',48000,'-c:a','libmp3lame',
 def decode(a,b):ff(['-i',a,'-ar',24000,'-ac',1,'-c:a','pcm_s16le',b])
 def rms(a):return float(np.sqrt(np.mean(a.astype(float)**2)))
 
-def run(fixtures,out,case_ids,manifest_sha,gate,*,donors=None,generate=None,max_calls=0,reviewed_refs=None,allow_discarded_donor_mismatch=False,review_h07_orthography=False):
+def run(fixtures,out,case_ids,manifest_sha,gate,*,donors=None,generate=None,max_calls=0,reviewed_refs=None,allow_discarded_donor_mismatch=False,review_h07_orthography=False,research_wider_tempo=False):
     """generate(spec)->existing local WAV path. No default generation; max one call per row."""
     fixtures,out=Path(fixtures),Path(out)
     if not 0<=max_calls<=11 or (not generate and max_calls):
@@ -51,13 +51,17 @@ def run(fixtures,out,case_ids,manifest_sha,gate,*,donors=None,generate=None,max_
     if sha(manifest)!=manifest_sha:raise ValueError('Fixture manifest differs from registered SHA256')
     meta=json.loads(manifest.read_text())
     cases={c['id']:c for c in meta['cases']}
+    if research_wider_tempo and (meta.get('suite')!='historical11' or case_ids!=['H05','H09','H06']
+        or generate is not None or set(donors or {})!=set(case_ids) or max_calls):
+        raise ValueError('Wider-tempo experiment requires exactly three prerecorded, pinned historical donors and no native calls')
     if not 1<=len(case_ids)<=11 or len(set(case_ids))!=len(case_ids) or not set(case_ids)<=cases.keys():
         raise ValueError('Use one suite and a predeclared case list')
     out.mkdir(parents=True)
     raw_transcriber=gate.transcriber; donors=donors or {}
     if not raw_transcriber or not gate.speaker_verifier: raise ValueError('Pinned ASR and speaker QA both required')
     report={'suite':meta.get('suite','natural11'),'manifest_sha256':manifest_sha,'human_listening':'unscored',
-            'release_eligible':False,'model_calls':0,'cases':[]}
+            'release_eligible':False,'model_calls':0,'cases':[],
+            'tempo_scope': 'diagnostic_wider_bound_only' if research_wider_tempo else 'standard_research_bound'}
     def save():
         temp=out/'report.tmp.json'
         temp.write_text(json.dumps(report,indent=2,default=str))
@@ -168,6 +172,11 @@ def run(fixtures,out,case_ids,manifest_sha,gate,*,donors=None,generate=None,max_
                 r['donor_request']=spec; report['model_calls']+=1;save()
                 donor=generate(spec)
             donor=Path(donor);r['donor_sha256']=sha(donor)
+            if research_wider_tempo:
+                pins={'H05':'c50a483c9f22cebe2daf916e14e874242adf66d37c08c6f7189184a35fb11943',
+                      'H09':'b0c9961f756b236fa6f059e913926b6abe4d1d870030e85708521e881b10ab34',
+                      'H06':'40345b74fc37f813ce5be724a0ef69b18bac4edcc91096b72d67283dbda1e6af'}
+                if r['donor_sha256']!=pins[cid]:raise ValueError('Wider-tempo donor hash mismatch')
             d=n.read_pcm(donor); obs=t(donor);r['donor_asr']=obs['text']
             tokens=normalized_tokens(obs['text'])
             dw=_flat_word_tokens(obs)
@@ -188,7 +197,7 @@ def run(fixtures,out,case_ids,manifest_sha,gate,*,donors=None,generate=None,max_
                 r['donor_guard_asr']=t(inner_wav)['text']
                 if normalized_tokens(r['donor_guard_asr'])!=r['donor_guard_tokens']:
                     raise ValueError('Isolated guarded donor crop did not say the exact anchored phrase')
-            fit=fit_wsola(d[d0:d1],hi-lo); level=min(1.,rms(v[lo:hi])/max(1.,rms(fit)))
+            fit=fit_wsola(d[d0:d1],hi-lo,research_wider_ratio=research_wider_tempo); level=min(1.,rms(v[lo:hi])/max(1.,rms(fit)))
             bounds=[math.nextafter(q/SR,math.inf) for q in (lo,hi)]
             plan={'expected_transcript':c['expected_transcript'],'identity_required':True}
             for ms in (6,12):

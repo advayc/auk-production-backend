@@ -1,11 +1,12 @@
 """Research fit only: fixed-size waveform similarity OLA, exact window/support."""
 import numpy as np
 
-def fit_wsola(pcm,n,sr=24000):
+def fit_wsola(pcm,n,sr=24000,*,research_wider_ratio=False):
     x=np.asarray(pcm,dtype=np.float64)
     m=len(x)
-    if x.ndim!=1 or not np.all(np.isfinite(x)) or not .85<=m/n<=1.15:
-        raise ValueError('Donor must be finite mono and within existing 15% bound')
+    lower,upper=(.775,1.225) if research_wider_ratio else (.85,1.15)
+    if n<=0 or x.ndim!=1 or not np.all(np.isfinite(x)) or not lower<=m/n<=upper:
+        raise ValueError('Donor must be finite mono and within the registered tempo bound')
     if m==n:return x.copy()
     g=round(.030*sr); hop=g//2; memory=round(.004*sr)
     if min(m,n)<4*g:raise ValueError('Phrase too short for reliable overlap/add')
