@@ -1,0 +1,205 @@
+"""Opt-in server-owned proof and byte-bound MP3 QA for reviewed localized replace.
+
+Known aligned stems only. This is not source separation or a listening approval.
+"""
+from pathlib import Path
+import json, math, re, shutil, subprocess, time, uuid, wave
+from .core import (EditorError, atomic_json, sha256_file, flow_mac,
+                   flow_evidence_verify, normalized_tokens, FLOW_SESSION_ID)
+from .remix import check_bed_format
+from .transplant import _read_mono, SAMPLE_RATE
+
+TTL_SECONDS = 900
+
+
+def _fail(code, message):
+    raise EditorError(code, message)
+
+
+def _state_path(root, session_id):
+    if not isinstance(session_id, str) or not FLOW_SESSION_ID.fullmatch(session_id):
+        _fail('delivery_review_invalid', 'Invalid worker-owned review session.')
+    return Path(root) / (session_id + '.delivery.json')
+
+
+def revoke_review(root, session_id):
+    if root is not None:
+        _state_path(root, session_id).unlink(missing_ok=True)
+
+
+def delivery_payload(parameters, evidence):
+    return {'span_mac': parameters.get('flow_mac'),
+            'session_id': (parameters.get('flow_evidence') or {}).get('session_id'),
+            'edited_segment_text': parameters.get('edited_segment_text'),
+            'original_text': parameters.get('original_text'),
+            'replacement_text': parameters.get('replacement_text'),
+            'review': evidence}
+
+
+def bind_review(root, session_id, key, parameters, proof_id, source_sha):
+    if not isinstance(proof_id, str) or not re.fullmatch(r'[0-9a-f]{32}', proof_id):
+        _fail('delivery_proof_invalid', 'Use the proof ID issued by the worker.')
+    evidence = {'proof_id':proof_id, 'source_sha256':source_sha, 'nonce':uuid.uuid4().hex,
+                'operation':'replace', 'retime_neighbors':False}
+    mac = flow_mac(key, delivery_payload(parameters, evidence))
+    atomic_json(_state_path(root, session_id), {'review':evidence, 'mac':mac, 'issued':time.time()})
+    return evidence,mac
+
+
+def verify_exact_sum(dry, bed, mixed):
+    check_bed_format(dry, bed)
+    check_bed_format(dry, mixed)
+    d,b,m = map(_read_mono, (dry,bed,mixed))
+    for path, samples in ((dry,d),(bed,b),(mixed,m)):
+        with wave.open(str(path)) as w:
+            if w.getnframes()!=len(samples) or w.getcomptype()!='NONE':
+                _fail('delivery_mix_proof_failed','Original stem PCM is truncated or compressed.')
+    if not d or len(d)!=len(b) or len(d)!=len(m) or any(x+y!=z for x,y,z in zip(d,b,m)):
+        _fail('delivery_mix_proof_failed', 'Original mixed PCM must equal supplied dry voice plus original bed at every sample, without clipping.')
+    return len(d)
+
+
+class MixProofRegistry:
+    """In-memory one-use worker registry, with private hash-bound stem snapshots."""
+    def __init__(self, root):
+        self.root = Path(root)
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.pending = {}
+
+    def register(self, dry, bed, original_mix):
+        proof_id = uuid.uuid4().hex
+        directory = self.root / proof_id
+        directory.mkdir(mode=0o700)
+        try:
+            paths, hashes = {}, {}
+            for k,source in (('dry',dry),('bed',bed),('original_mix',original_mix)):
+                source = Path(source).resolve()
+                target = directory / (k+'.wav')
+                h = sha256_file(source)
+                shutil.copyfile(source,target)
+                if sha256_file(target)!=h or sha256_file(source)!=h:
+                    _fail('delivery_proof_stale','Stem changed during registration.')
+                paths[k]=target
+                hashes[k]=h
+            frames=verify_exact_sum(paths['dry'],paths['bed'],paths['original_mix'])
+            data={'paths':paths,'hashes':hashes,'frames':frames,'issued':time.monotonic()}
+            self.pending[proof_id]=data
+            return proof_id
+        except Exception:
+            shutil.rmtree(directory,ignore_errors=True)
+            raise
+
+    def claim(self, parameters, source_sha, flow_registry):
+        p=parameters
+        review=p.get('delivery_review')
+        sid=(p.get('flow_evidence') or {}).get('session_id')
+        mac=p.get('delivery_mac')
+        if (not isinstance(review,dict) or review.get('operation')!='replace'
+            or review.get('retime_neighbors') is not False
+            or review.get('source_sha256')!=source_sha or p.get('span_confirmed') is not True
+            or p.get('alignment_source') not in ('user_corrected','asr_accepted')
+            or p.get('background_bed_path') or p.get('output_asr_variants') or p.get('segment_asr_variants')):
+            _fail('delivery_review_invalid','Verified delivery needs bound reviewed one-word replacement and worker-owned stems; unsupported evidence rejected.')
+        state_path=_state_path(flow_registry,sid)
+        if not flow_evidence_verify(flow_registry,sid,delivery_payload(p,review),mac):
+            _fail('delivery_review_invalid','Verified delivery review MAC mismatch.')
+        try:
+            state=json.loads(state_path.read_text())
+        except (OSError, ValueError):
+            _fail('delivery_review_stale','Verified delivery review is stale or already used.')
+        if (state.get('review')!=review or state.get('mac')!=mac
+            or not 0<=time.time()-state.get('issued',0)<=TTL_SECONDS):
+            _fail('delivery_review_stale','Verified delivery review is stale or superseded.')
+        before,after=map(normalized_tokens,(p['segment_text'],p['edited_segment_text']))
+        diffs=[i for i,(x,y) in enumerate(zip(before,after)) if x!=y]
+        if len(before)!=len(after) or len(diffs)!=1:
+            _fail('delivery_review_invalid','Only a single reviewed localized replacement is qualified.')
+        measured=p.get('changed_span_words')
+        if not isinstance(measured,list) or len(measured)!=1 or normalized_tokens(measured[0].get('word',''))!=[before[diffs[0]]]:
+            _fail('delivery_review_invalid','Established changed-word timing required; no neighbor retiming authorized.')
+        proof=self.pending.get(review.get('proof_id'))
+        if proof is None or time.monotonic()-proof['issued']>TTL_SECONDS or proof['hashes']['dry']!=source_sha:
+            _fail('delivery_proof_stale','Known aligned source/bed proof is missing, expired, or for another source.')
+        self.recheck(proof)
+        # Consume before inference. No caller-selected retry/reuse of accepted evidence.
+        state_path.unlink()
+        del self.pending[review['proof_id']]
+        return proof
+
+    @staticmethod
+    def recheck(proof):
+        try:
+            unchanged=all(sha256_file(p)==proof['hashes'][k] for k,p in proof['paths'].items())
+        except OSError:
+            unchanged=False
+        if not unchanged:
+            _fail('delivery_proof_stale','Worker-owned original stems changed.')
+        if verify_exact_sum(**{'dry':proof['paths']['dry'],'bed':proof['paths']['bed'],'mixed':proof['paths']['original_mix']})!=proof['frames']:
+            _fail('delivery_proof_stale','Original frame proof changed.')
+
+
+def strict_gate(gate, source, output, expected, evidence_path=None):
+    if (gate.transcriber is None or gate.speaker_verifier is None or
+        gate.speaker_threshold!=.75 or gate.max_text_error!=0):
+        _fail('delivery_qa_unavailable','Pinned exact transcript and .75 speaker QA required.')
+    qa=gate.check(source,output,{'expected_transcript':expected,'identity_required':True})
+    if evidence_path is not None:
+        atomic_json(evidence_path,qa)  # preserve actual rejected readback without serving MP3
+    checks=qa.get('checks',{})
+    if (not qa.get('automatic_pass') or not normalized_tokens(expected)
+        or normalized_tokens(checks.get('transcript',{}).get('observed',''))!=normalized_tokens(expected)
+        or not checks.get('speaker',{}).get('passed')):
+        _fail('delivery_qa_failed','Exact transcript or speaker identity failed for the qualified artifact.')
+    return qa
+
+
+def qualify_mp3(folder, dry_edit, mixed, proof, review_word, gate, expected):
+    """Encode one final MP3 and decode it once to the canonical PCM QA format."""
+    MixProofRegistry.recheck(proof)
+    d,e,b,m,o=map(_read_mono,(proof['paths']['dry'],dry_edit,proof['paths']['bed'],mixed,proof['paths']['original_mix']))
+    if not all(len(x)==proof['frames'] for x in (d,e,b,m,o)):
+        _fail('delivery_pcm_failed','Sample count changed.')
+    # Only changed word authorized; the reviewed context does not authorize retiming neighbors.
+    lo,hi=(round(float(review_word[k])*SAMPLE_RATE) for k in ('start','end'))
+    if not 0<=lo<hi<=len(d) or d[:lo]!=e[:lo] or d[hi:]!=e[hi:] or d[lo:hi]==e[lo:hi]:
+        _fail('delivery_pcm_failed','Changed word bounds or unchanged dry neighbors failed.')
+    if (m[:lo]!=o[:lo] or m[hi:]!=o[hi:] or any(x+y!=z for x,y,z in zip(e,b,m))):
+        _fail('delivery_pcm_failed','Original bed or unchanged mix samples failed.')
+    folder=Path(folder)
+    strict_gate(gate,proof['paths']['dry'],dry_edit,expected,folder/'qualified-dry-qa.json')
+    target=folder/'qualified.mp3';decoded=folder/'qualified-decoded.wav'
+    proc_hash=sha256_file(mixed)
+    def run(args):
+        return subprocess.run(args,check=True,capture_output=True,text=True,timeout=90)
+    try:
+        run(['ffmpeg','-v','error','-nostdin','-xerror','-i',str(mixed),'-map','0:a:0','-map_metadata','-1',
+             '-ar','48000','-c:a','libmp3lame','-b:a','320k','-n',str(target)])
+        target_hash=sha256_file(target)
+        meta=json.loads(run(['ffprobe','-v','error','-show_entries','stream=codec_name,sample_rate,channels,bit_rate:format=duration',
+                             '-of','json',str(target)]).stdout)
+        s=meta['streams'][0];duration=float(meta['format']['duration'])
+        if (s['codec_name']!='mp3' or int(s['sample_rate'])!=48000 or s['channels']!=1
+            or int(s['bit_rate'])!=320000 or not math.isfinite(duration)
+            or abs(duration-len(d)/24000)>.15):
+            _fail('delivery_codec_failed','Qualified MP3 format or duration mismatch.')
+        run(['ffmpeg','-v','error','-nostdin','-xerror','-i',str(target),'-map','0:a:0','-ac','1',
+             '-ar','24000','-c:a','pcm_s16le','-n',str(decoded)])
+        res=_read_mono(decoded)
+        if len(res)!=len(d):
+            _fail('delivery_codec_failed','Decoded MP3 frame count mismatch.')
+        if any(abs(x)>=32767 for x in res):
+            _fail('delivery_codec_failed','Decoded MP3 clips at PCM full scale.')
+        qa=strict_gate(gate,proof['paths']['dry'],decoded,expected,folder/'qualified-decoded-qa.json')
+        MixProofRegistry.recheck(proof)
+        if sha256_file(target)!=target_hash or sha256_file(mixed)!=proc_hash:
+            _fail('delivery_artifact_changed','Encoded or processing artifact changed during QA.')
+        return {'format':'mp3','output_path':str(target),'mp3_sha256':target_hash,
+                'processing_wav_path':str(mixed),'processing_wav_sha256':proc_hash,
+                'decoded_sha256':sha256_file(decoded),'decoded_frame_count':len(res),
+                'decoded_qa':qa,'original_stem_sha256':proof['hashes'],
+                'unchanged_outside_interval_pcm_exact':True,'original_bed_bit_exact_in_lossless_mix':True,
+                'sample_range':[lo,hi],'lossy':True,'human_listening':'unscored',
+                'sample_rate':48000,'channels':1,'bitrate_requested_kbps':320,'duration_seconds':duration}
+    except Exception:
+        target.unlink(missing_ok=True)
+        raise

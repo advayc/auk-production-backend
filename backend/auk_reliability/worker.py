@@ -7,7 +7,7 @@ from .policy import plan_request, RETRYABLE, PROFILES
 from .phrase import phrase_spans, replace_span
 from .qa import SemanticQAGate
 from .segment import normalize_recording, verify_alignment, splice
-from .transplant import insert_transplant, localized_transplant
+from .transplant import insert_transplant, localized_transplant, _read_mono
 from .diagnostics import outside_interval_pcm_exact, classify_transcript_disagreement
 from .seam import seam_report
 from .nvdel_surgical import remove_nonverbal
@@ -15,6 +15,7 @@ from .trimdelete import boundary_estimate, candidate_cuts, trim_delete
 from .stylefix import prosody_transplant
 from .enhance import run_voice_enhancer
 from .remix import check_bed_format, remix_aligned_bed
+from .verified_delivery import MixProofRegistry, qualify_mp3
 
 @dataclasses.dataclass
 class Result:
@@ -29,13 +30,17 @@ class Result:
  latency_seconds: float
  attempts: list
  request_dir: str
+ verified_delivery_required: bool = False
+ verified_delivery: dict | None = None
 
 class ReliabilityWorker:
  """Single-worker backend with bounded retries and isolated request artifacts."""
- def __init__(self, adapter, root, *, limits=Limits(), semantic_gate=None, runtime_profile=None, max_attempts=3):
+ def __init__(self, adapter, root, *, limits=Limits(), semantic_gate=None, runtime_profile=None, max_attempts=3, verified_delivery=False):
   if max_attempts not in (1,2,3): raise ValueError('max_attempts must be 1-3')
   self.adapter=adapter;self.root=Path(root);self.root.mkdir(parents=True,exist_ok=True)
   self.limits=limits;self.gate=semantic_gate or SemanticQAGate();self.runtime_profile=runtime_profile or {}
+  self.verified_delivery_enabled=(verified_delivery is True)
+  self.mix_proofs=MixProofRegistry(self.root/'.mix-proofs') if self.verified_delivery_enabled else None
   self.max_attempts=max_attempts;self.lock=threading.Lock();self.deadline=None
   # Worker-owned flow registry: corrected-transcript session keys live here, inside
   # the worker's runs root, so verification never follows a caller-supplied path.
@@ -46,6 +51,11 @@ class ReliabilityWorker:
   try:fcntl.flock(self.lockfile,fcntl.LOCK_EX|fcntl.LOCK_NB)
   except BlockingIOError as exc:
    self.lockfile.close();raise EditorError('worker_busy','Another process owns this backend root.') from exc
+ def register_verified_mix(self,dry,bed,original_mix):
+  if not self.verified_delivery_enabled:raise EditorError('delivery_disabled','Verified artifact delivery is server-disabled.')
+  for path in (dry,bed,original_mix):
+   probe_audio(Path(path),self.limits)
+  return self.mix_proofs.register(dry,bed,original_mix)
  def set_deadline(self, budget_seconds):
   if budget_seconds is None:self.deadline=None;return
   if not isinstance(budget_seconds,(int,float)) or not math.isfinite(budget_seconds) or budget_seconds<=0:
@@ -73,6 +83,16 @@ class ReliabilityWorker:
   if mode=='transcript_editor' and end is None: raise EditorError('missing_interval','Transcript editing requires explicit segment_start/end_seconds.')
   localized=mode=='transcript_editor' and not whole_clip
   bed=p.get('background_bed_path')
+  qualified=self.verified_delivery_enabled and localized and operation=='replace'
+  if ('delivery_review' in p or 'delivery_mac' in p) and not qualified:
+   raise EditorError('delivery_disabled','Verified delivery is not enabled for this operation.')
+  proof=None;delivery_record=None
+  if qualified:
+   if self.gate.transcriber is None or self.gate.speaker_verifier is None or self.gate.speaker_threshold!=.75 or self.gate.max_text_error!=0:
+    raise EditorError('delivery_qa_unavailable','Exact transcript and .75 speaker QA required.')
+   # Review proof must be valid before any inference. Full flow MAC verified below.
+   proof=self.mix_proofs.claim(p,digest,self.flow_registry)
+   bed=proof['paths']['bed']
   if bed and (not localized or operation!='replace'):
    raise EditorError('remix_scope_invalid','A supplied background bed is supported only for localized replacement on isolated dry voice.')
   if localized:
@@ -98,6 +118,10 @@ class ReliabilityWorker:
   full=folder/'normalized-source.wav'
   if mode=='transcript_editor':full_duration=normalize_recording(source,full,limits)
   if bed:check_bed_format(source,bed)
+  if qualified:
+   self.mix_proofs.recheck(proof)
+   if sha256_file(source)!=digest or _read_mono(full)!=_read_mono(proof['paths']['dry']):
+    raise EditorError('delivery_proof_stale','Normalized worker input differs from the verified dry stem.')
   if localized:
    # Localized edits generate from the full clip (speaker context intact) and
    # transplant the changed phrase back into the verified interval. The old
@@ -267,6 +291,11 @@ class ReliabilityWorker:
       record['remix']=remix_aligned_bed(full,final,bed,mixed,float(start),float(end))
       record['artifact_paths'].append(str(mixed))
       final=mixed
+     if qualified:
+      delivery_record=qualify_mp3(ad,ad/'spliced.wav',final,proof,p['changed_span_words'][0],self.gate,full_edited)
+      record['verified_delivery']=delivery_record
+      record['artifact_paths'].extend([delivery_record['output_path'],str(ad/'qualified-decoded.wav'),
+                                  str(ad/'qualified-dry-qa.json'),str(ad/'qualified-decoded-qa.json')])
      selected=str(final);record['selected']=True;reason=None
     else:
      reason='qa_unverified' if qa['unverified'] else 'qa_failed';record['failure_reason']=reason
@@ -298,6 +327,10 @@ class ReliabilityWorker:
    except Exception as exc:
     reason=getattr(exc,'code',type(exc).__name__);record['failure_reason']=reason
     record['error_detail']=str(exc)[:1800]
+    # Keep QA evidence even when rejected MP3 is withdrawn.
+    if qualified:
+     for evidence in (ad/'qualified-dry-qa.json',ad/'qualified-decoded-qa.json',ad/'qualified-decoded.wav'):
+      if evidence.is_file():record['artifact_paths'].append(str(evidence))
     # A technically valid artifact is never lost merely because later QA failed.
     qa_pass=False;record['automatic_qa_pass']=False
    record['latency_seconds']=time.monotonic()-began;attempts.append(record)
@@ -307,8 +340,17 @@ class ReliabilityWorker:
    if number<self.max_attempts:
     self.adapter.stop();time.sleep(min(.25*2**(number-1),1))
   result=Result(rid,'qa_pass_review_pending' if selected else ('review_required' if technical else 'failed'),
-   technical,qa_pass,None,selected,reason,profile,time.monotonic()-request_started,attempts,str(folder))
-  atomic_json(folder/'result.json',dataclasses.asdict(result));return result
+   technical,qa_pass,None,selected,reason,profile,time.monotonic()-request_started,attempts,str(folder),qualified,delivery_record if selected else None)
+  atomic_json(folder/'result.json',dataclasses.asdict(result))
+  if selected and qualified:
+   # Publish immutable qualified artifact metadata without ever re-encoding.
+   atomic_json(folder/'final-export.json',delivery_record)
+   atomic_json(folder/'final-result.json',{'output_path':delivery_record['output_path'],
+    'mp3_sha256':delivery_record['mp3_sha256'],'format':'mp3','mime_type':'audio/mpeg',
+    'technical_success':True,'processing_automatic_qa_pass':True,'encoded_file_decode_pass':True,
+    'final_decoded_automatic_qa_pass':True,'lossy':True,'semantic_success':None,
+    'quality_review_required':True,'human_listening':'unscored','export_record':str(folder/'final-export.json')})
+  return result
  def close(self):
   if self.lockfile.closed:return
   self.adapter.stop();fcntl.flock(self.lockfile,fcntl.LOCK_UN);self.lockfile.close()
