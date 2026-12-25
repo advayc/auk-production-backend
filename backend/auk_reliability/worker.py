@@ -35,7 +35,7 @@ class Result:
 
 class ReliabilityWorker:
  """Single-worker backend with bounded retries and isolated request artifacts."""
- def __init__(self, adapter, root, *, limits=Limits(), semantic_gate=None, runtime_profile=None, max_attempts=3, verified_delivery=False, experimental_saved_donor=False):
+ def __init__(self, adapter, root, *, limits=Limits(), semantic_gate=None, runtime_profile=None, max_attempts=3, verified_delivery=False, experimental_saved_donor=False, experimental_complete_review=False):
   if max_attempts not in (1,2,3): raise ValueError('max_attempts must be 1-3')
   self.adapter=adapter;self.root=Path(root);self.root.mkdir(parents=True,exist_ok=True)
   self.limits=limits;self.gate=semantic_gate or SemanticQAGate();self.runtime_profile=runtime_profile or {}
@@ -43,6 +43,9 @@ class ReliabilityWorker:
   self.experimental_saved_donor_enabled=(experimental_saved_donor is True)
   if self.experimental_saved_donor_enabled and not self.verified_delivery_enabled:
    raise ValueError('Saved donor requires the verified delivery server flag.')
+  self.experimental_complete_review_enabled=(experimental_complete_review is True)
+  if self.experimental_complete_review_enabled and not (self.verified_delivery_enabled and self.experimental_saved_donor_enabled):
+   raise ValueError('Complete review requires verified delivery and saved donor server flags.')
   self.mix_proofs=MixProofRegistry(self.root/'.mix-proofs') if self.verified_delivery_enabled else None
   self.max_attempts=max_attempts;self.lock=threading.Lock();self.deadline=None
   # Worker-owned flow registry: corrected-transcript session keys live here, inside
@@ -98,7 +101,12 @@ class ReliabilityWorker:
    if self.gate.transcriber is None or self.gate.speaker_verifier is None or self.gate.speaker_threshold!=.75 or self.gate.max_text_error!=0:
     raise EditorError('delivery_qa_unavailable','Exact transcript and .75 speaker QA required.')
    # Review proof must be valid before any inference. Full flow MAC verified below.
-   proof=self.mix_proofs.claim(p,digest,self.flow_registry,allow_saved_donor=self.experimental_saved_donor_enabled)
+   if 'complete_review' in (p.get('delivery_review') or {}):
+    from .complete_review import MAX_SECONDS
+    if not 0<meta['duration_seconds']<=MAX_SECONDS:
+     raise EditorError('complete_review_invalid','Complete review limited to short original utterances at most five seconds.')
+   proof=self.mix_proofs.claim(p,digest,self.flow_registry,allow_saved_donor=self.experimental_saved_donor_enabled,
+                               allow_complete_review=self.experimental_complete_review_enabled)
    bed=proof['paths']['bed']
   if bed and (not localized or operation!='replace'):
    raise EditorError('remix_scope_invalid','A supplied background bed is supported only for localized replacement on isolated dry voice.')
@@ -376,7 +384,14 @@ class ReliabilityWorker:
     raise EditorError('delivery_proof_stale','Registered donor changed before use.')
    self.mix_proofs.recheck(proof)
    dry=ad/'spliced.wav';mixed=ad/'remixed.wav'
-   edit=run_saved_donor(full,donor,p,self.gate,expected,dry,
+   active=p
+   nested=p['delivery_review'].get('complete_review')
+   if nested is not None:
+    from .complete_review import nested_parameters
+    active=nested_parameters(p,nested)
+    record['mechanism']='experimental_complete_review_saved_donor'
+    record['complete_review']=nested
+   edit=run_saved_donor(full,donor,active,self.gate,expected,dry,
                        retime_neighbors=p['delivery_review']['retime_neighbors'])
    if sha256_file(donor)!=saved['descriptor']['donor_sha256']:
     raise EditorError('delivery_proof_stale','Registered donor changed during use.')
@@ -385,6 +400,8 @@ class ReliabilityWorker:
    authorized=tuple(edit['authorized_samples'])
    if p['delivery_review']['retime_neighbors']:
     bounds=authorized
+    if nested is not None and list(bounds)!=nested['nested_samples']:
+     raise EditorError('complete_review_invalid','Saved donor changed outside nested authorization.')
    else:
     word=p['changed_span_words'][0]
     bounds=tuple(round(float(word[k])*24000) for k in ('start','end'))

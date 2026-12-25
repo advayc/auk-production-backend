@@ -8,6 +8,7 @@ from .core import (EditorError, atomic_json, sha256_file, flow_mac,
                    flow_evidence_verify, normalized_tokens, FLOW_SESSION_ID)
 from .remix import check_bed_format
 from .transplant import _read_mono, SAMPLE_RATE
+from .complete_review import derive_nested_review
 
 TTL_SECONDS = 900
 
@@ -36,7 +37,7 @@ def delivery_payload(parameters, evidence):
             'review': evidence}
 
 
-def bind_review(root, session_id, key, parameters, proof_id, source_sha, *, saved_donor_proof=None, retime_neighbors=False):
+def bind_review(root, session_id, key, parameters, proof_id, source_sha, *, saved_donor_proof=None, retime_neighbors=False, complete_review_context=None):
     if not isinstance(proof_id, str) or not re.fullmatch(r'[0-9a-f]{32}', proof_id):
         _fail('delivery_proof_invalid', 'Use the proof ID issued by the worker.')
     evidence = {'proof_id':proof_id, 'source_sha256':source_sha, 'nonce':uuid.uuid4().hex,
@@ -49,6 +50,9 @@ def bind_review(root, session_id, key, parameters, proof_id, source_sha, *, save
             or not re.fullmatch(r'[0-9a-f]{64}',str(saved_donor_proof['donor_sha256']))):
             _fail('delivery_review_invalid','Invalid server-issued saved-donor proof.')
         evidence['saved_donor']=dict(saved_donor_proof)
+    if complete_review_context is not None:
+        if saved_donor_proof is None:_fail('complete_review_invalid','Complete review requires a saved-donor proof.')
+        evidence['complete_review']=derive_nested_review(parameters,complete_review_context)
     mac = flow_mac(key, delivery_payload(parameters, evidence))
     atomic_json(_state_path(root, session_id), {'review':evidence, 'mac':mac, 'issued':time.time()})
     return evidence,mac
@@ -119,7 +123,7 @@ class MixProofRegistry:
             target.unlink(missing_ok=True)
             raise
 
-    def claim(self, parameters, source_sha, flow_registry, *, allow_saved_donor=False):
+    def claim(self, parameters, source_sha, flow_registry, *, allow_saved_donor=False, allow_complete_review=False):
         p=parameters
         review=p.get('delivery_review')
         sid=(p.get('flow_evidence') or {}).get('session_id')
@@ -128,6 +132,7 @@ class MixProofRegistry:
             or type(review.get('retime_neighbors')) is not bool
             or (review.get('retime_neighbors') and 'saved_donor' not in review)
             or ('saved_donor' in review and not allow_saved_donor)
+            or ('complete_review' in review and (not allow_complete_review or 'saved_donor' not in review))
             or review.get('source_sha256')!=source_sha or p.get('span_confirmed') is not True
             or p.get('alignment_source') not in ('user_corrected','asr_accepted')
             or p.get('background_bed_path') or p.get('output_asr_variants') or p.get('segment_asr_variants')):
@@ -152,6 +157,10 @@ class MixProofRegistry:
         proof=self.pending.get(review.get('proof_id'))
         if proof is None or time.monotonic()-proof['issued']>TTL_SECONDS or proof['hashes']['dry']!=source_sha:
             _fail('delivery_proof_stale','Known aligned source/bed proof is missing, expired, or for another source.')
+        if 'complete_review' in review:
+            nested=review['complete_review']
+            if (not isinstance(nested,dict) or nested!=derive_nested_review(p,{'before':nested.get('before'),'after':nested.get('after')})):
+                _fail('complete_review_invalid','Signed nested descriptor differs from complete review.')
         if 'saved_donor' in review:
             donor=proof.get('donor') or {}
             if donor.get('descriptor')!=review['saved_donor']:
