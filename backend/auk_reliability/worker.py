@@ -35,11 +35,14 @@ class Result:
 
 class ReliabilityWorker:
  """Single-worker backend with bounded retries and isolated request artifacts."""
- def __init__(self, adapter, root, *, limits=Limits(), semantic_gate=None, runtime_profile=None, max_attempts=3, verified_delivery=False):
+ def __init__(self, adapter, root, *, limits=Limits(), semantic_gate=None, runtime_profile=None, max_attempts=3, verified_delivery=False, experimental_saved_donor=False):
   if max_attempts not in (1,2,3): raise ValueError('max_attempts must be 1-3')
   self.adapter=adapter;self.root=Path(root);self.root.mkdir(parents=True,exist_ok=True)
   self.limits=limits;self.gate=semantic_gate or SemanticQAGate();self.runtime_profile=runtime_profile or {}
   self.verified_delivery_enabled=(verified_delivery is True)
+  self.experimental_saved_donor_enabled=(experimental_saved_donor is True)
+  if self.experimental_saved_donor_enabled and not self.verified_delivery_enabled:
+   raise ValueError('Saved donor requires the verified delivery server flag.')
   self.mix_proofs=MixProofRegistry(self.root/'.mix-proofs') if self.verified_delivery_enabled else None
   self.max_attempts=max_attempts;self.lock=threading.Lock();self.deadline=None
   # Worker-owned flow registry: corrected-transcript session keys live here, inside
@@ -56,6 +59,10 @@ class ReliabilityWorker:
   for path in (dry,bed,original_mix):
    probe_audio(Path(path),self.limits)
   return self.mix_proofs.register(dry,bed,original_mix)
+ def register_saved_donor(self,proof_id,donor):
+  if not self.experimental_saved_donor_enabled:raise EditorError('saved_donor_disabled','Saved donor server flag is disabled.')
+  probe_audio(Path(donor),self.limits)
+  return self.mix_proofs.register_donor(proof_id,donor)
  def set_deadline(self, budget_seconds):
   if budget_seconds is None:self.deadline=None;return
   if not isinstance(budget_seconds,(int,float)) or not math.isfinite(budget_seconds) or budget_seconds<=0:
@@ -91,7 +98,7 @@ class ReliabilityWorker:
    if self.gate.transcriber is None or self.gate.speaker_verifier is None or self.gate.speaker_threshold!=.75 or self.gate.max_text_error!=0:
     raise EditorError('delivery_qa_unavailable','Exact transcript and .75 speaker QA required.')
    # Review proof must be valid before any inference. Full flow MAC verified below.
-   proof=self.mix_proofs.claim(p,digest,self.flow_registry)
+   proof=self.mix_proofs.claim(p,digest,self.flow_registry,allow_saved_donor=self.experimental_saved_donor_enabled)
    bed=proof['paths']['bed']
   if bed and (not localized or operation!='replace'):
    raise EditorError('remix_scope_invalid','A supplied background bed is supported only for localized replacement on isolated dry voice.')
@@ -122,6 +129,9 @@ class ReliabilityWorker:
    self.mix_proofs.recheck(proof)
    if sha256_file(source)!=digest or _read_mono(full)!=_read_mono(proof['paths']['dry']):
     raise EditorError('delivery_proof_stale','Normalized worker input differs from the verified dry stem.')
+  if qualified and 'saved_donor' in p['delivery_review']:
+   # No vendor adapter call, one immutable candidate; default path remains below.
+   return self._saved_donor(folder,rid,full,bed,p,proof,full_edited,profile,request_started)
   if localized:
    # Localized edits generate from the full clip (speaker context intact) and
    # transplant the changed phrase back into the verified interval. The old
@@ -350,6 +360,61 @@ class ReliabilityWorker:
     'technical_success':True,'processing_automatic_qa_pass':True,'encoded_file_decode_pass':True,
     'final_decoded_automatic_qa_pass':True,'lossy':True,'semantic_success':None,
     'quality_review_required':True,'human_listening':'unscored','export_record':str(folder/'final-export.json')})
+  return result
+
+ def _saved_donor(self,folder,rid,full,bed,p,proof,expected,profile,began):
+  from .saved_donor import run_saved_donor
+  ad=folder/'attempt-01';ad.mkdir()
+  record={'attempt':1,'mechanism':'experimental_saved_donor','model_calls':0,
+          'artifact_paths':[],'technical_success':False,'automatic_qa_pass':False,
+          'selected':False,'started_at':utc_now()}
+  selected=None;delivery=None;reason=None;technical=False
+  try:
+   saved=proof['donor']
+   donor=saved['path']
+   if sha256_file(donor)!=saved['descriptor']['donor_sha256']:
+    raise EditorError('delivery_proof_stale','Registered donor changed before use.')
+   self.mix_proofs.recheck(proof)
+   dry=ad/'spliced.wav';mixed=ad/'remixed.wav'
+   edit=run_saved_donor(full,donor,p,self.gate,expected,dry,
+                       retime_neighbors=p['delivery_review']['retime_neighbors'])
+   if sha256_file(donor)!=saved['descriptor']['donor_sha256']:
+    raise EditorError('delivery_proof_stale','Registered donor changed during use.')
+   record['saved_donor']={**saved['descriptor'],**edit}
+   record['artifact_paths'].append(str(dry))
+   authorized=tuple(edit['authorized_samples'])
+   if p['delivery_review']['retime_neighbors']:
+    bounds=authorized
+   else:
+    word=p['changed_span_words'][0]
+    bounds=tuple(round(float(word[k])*24000) for k in ('start','end'))
+    if authorized!=bounds:raise EditorError('delivery_review_invalid','Saved donor changed unauthorized support.')
+   st,en=(math.nextafter(i/24000,math.inf) for i in bounds)
+   record['remix']=remix_aligned_bed(full,dry,bed,mixed,st,en)
+   record['artifact_paths'].append(str(mixed))
+   technical=True;record['technical_success']=True
+   delivery=qualify_mp3(ad,dry,mixed,proof,p['changed_span_words'][0],self.gate,expected,
+                        authorized_samples=bounds if p['delivery_review']['retime_neighbors'] else None)
+   selected=str(mixed);record['selected']=True;record['automatic_qa_pass']=True
+   record['verified_delivery']=delivery
+   record['artifact_paths'].append(delivery['output_path'])
+  except Exception as exc:
+   reason=getattr(exc,'code',type(exc).__name__)
+   record.update(failure_reason=reason,error_detail=str(exc)[:1800])
+  for f in ('qualified-dry-qa.json','qualified-decoded-qa.json','qualified-decoded.wav'):
+   if (ad/f).is_file():record['artifact_paths'].append(str(ad/f))
+  record['latency_seconds']=time.monotonic()-began
+  atomic_json(ad/'attempt.json',record);atomic_json(folder/'attempts.json',[record])
+  result=Result(rid,'qa_pass_review_pending' if selected else ('review_required' if technical else 'failed'),
+   technical,bool(selected),None,selected,reason,profile,time.monotonic()-began,[record],str(folder),True,delivery)
+  atomic_json(folder/'result.json',dataclasses.asdict(result))
+  if selected:
+   atomic_json(folder/'final-export.json',delivery)
+   atomic_json(folder/'final-result.json',{'output_path':delivery['output_path'],'mp3_sha256':delivery['mp3_sha256'],
+    'format':'mp3','mime_type':'audio/mpeg','technical_success':True,'processing_automatic_qa_pass':True,
+    'final_decoded_automatic_qa_pass':True,'encoded_file_decode_pass':True,'lossy':True,
+    'semantic_success':None,'quality_review_required':True,'human_listening':'unscored',
+    'export_record':str(folder/'final-export.json')})
   return result
  def close(self):
   if self.lockfile.closed:return
