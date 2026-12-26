@@ -37,21 +37,29 @@ def delivery_payload(parameters, evidence):
             'review': evidence}
 
 
-def bind_review(root, session_id, key, parameters, proof_id, source_sha, *, saved_donor_proof=None, retime_neighbors=False, complete_review_context=None):
+def bind_review(root, session_id, key, parameters, proof_id, source_sha, *, saved_donor_proof=None, retime_neighbors=False, complete_review_context=None, local_literal_proof=None):
     if not isinstance(proof_id, str) or not re.fullmatch(r'[0-9a-f]{32}', proof_id):
         _fail('delivery_proof_invalid', 'Use the proof ID issued by the worker.')
     evidence = {'proof_id':proof_id, 'source_sha256':source_sha, 'nonce':uuid.uuid4().hex,
                 'operation':'replace', 'retime_neighbors':retime_neighbors}
-    if type(retime_neighbors) is not bool or (retime_neighbors and saved_donor_proof is None):
-        _fail('delivery_review_invalid','Explicit retiming consent is only for a saved-donor review.')
+    if type(retime_neighbors) is not bool or (retime_neighbors and saved_donor_proof is None and local_literal_proof is None):
+        _fail('delivery_review_invalid','Explicit retiming consent requires an authenticated donor review.')
     if saved_donor_proof is not None:
         if (not isinstance(saved_donor_proof,dict) or set(saved_donor_proof)!= {'donor_id','donor_sha256'}
             or not re.fullmatch(r'[0-9a-f]{32}',str(saved_donor_proof['donor_id']))
             or not re.fullmatch(r'[0-9a-f]{64}',str(saved_donor_proof['donor_sha256']))):
             _fail('delivery_review_invalid','Invalid server-issued saved-donor proof.')
         evidence['saved_donor']=dict(saved_donor_proof)
+    if local_literal_proof is not None:
+        if (saved_donor_proof is not None or complete_review_context is None or retime_neighbors is not True or not isinstance(local_literal_proof,dict)
+            or set(local_literal_proof)!={'token_id','adapter_sha256','reference_mode'}
+            or not re.fullmatch(r'[0-9a-f]{32}',str(local_literal_proof['token_id']))
+            or not re.fullmatch(r'[0-9a-f]{64}',str(local_literal_proof['adapter_sha256']))
+            or local_literal_proof['reference_mode']!='complete_original_dry'):
+            _fail('delivery_review_invalid','Invalid or ambiguous local literal proof; complete review required.')
+        evidence['local_literal']=dict(local_literal_proof)
     if complete_review_context is not None:
-        if saved_donor_proof is None:_fail('complete_review_invalid','Complete review requires a saved-donor proof.')
+        if saved_donor_proof is None and local_literal_proof is None:_fail('complete_review_invalid','Complete review requires a donor proof.')
         evidence['complete_review']=derive_nested_review(parameters,complete_review_context)
     mac = flow_mac(key, delivery_payload(parameters, evidence))
     atomic_json(_state_path(root, session_id), {'review':evidence, 'mac':mac, 'issued':time.time()})
@@ -103,7 +111,7 @@ class MixProofRegistry:
 
     def register_donor(self,proof_id,donor):
         proof=self.pending.get(proof_id)
-        if proof is None or time.monotonic()-proof['issued']>TTL_SECONDS or 'donor' in proof:
+        if proof is None or time.monotonic()-proof['issued']>TTL_SECONDS or 'donor' in proof or 'local_literal' in proof:
             _fail('delivery_proof_stale','Saved donor must bind one fresh, unused mix proof.')
         source=Path(donor).resolve()
         target=proof['paths']['dry'].parent/'saved-donor.wav'
@@ -123,16 +131,27 @@ class MixProofRegistry:
             target.unlink(missing_ok=True)
             raise
 
-    def claim(self, parameters, source_sha, flow_registry, *, allow_saved_donor=False, allow_complete_review=False):
+    def register_local_literal(self,proof_id,adapter_sha256):
+        proof=self.pending.get(proof_id)
+        if proof is None or time.monotonic()-proof['issued']>TTL_SECONDS or 'donor' in proof or 'local_literal' in proof:
+            _fail('delivery_proof_stale','Local literal must bind one fresh unused known mix proof.')
+        if not re.fullmatch(r'[0-9a-f]{64}',str(adapter_sha256)):
+            _fail('delivery_proof_invalid','Invalid host local adapter identity.')
+        descriptor={'token_id':uuid.uuid4().hex,'adapter_sha256':adapter_sha256,'reference_mode':'complete_original_dry'}
+        proof['local_literal']=descriptor
+        return dict(descriptor)
+
+    def claim(self, parameters, source_sha, flow_registry, *, allow_saved_donor=False, allow_complete_review=False, allow_local_literal=False):
         p=parameters
         review=p.get('delivery_review')
         sid=(p.get('flow_evidence') or {}).get('session_id')
         mac=p.get('delivery_mac')
         if (not isinstance(review,dict) or review.get('operation')!='replace'
             or type(review.get('retime_neighbors')) is not bool
-            or (review.get('retime_neighbors') and 'saved_donor' not in review)
+            or (review.get('retime_neighbors') and 'saved_donor' not in review and 'local_literal' not in review)
             or ('saved_donor' in review and not allow_saved_donor)
-            or ('complete_review' in review and (not allow_complete_review or 'saved_donor' not in review))
+            or ('complete_review' in review and (not allow_complete_review or not ('saved_donor' in review or 'local_literal' in review)))
+            or ('local_literal' in review and (not allow_local_literal or 'complete_review' not in review or 'saved_donor' in review or review.get('retime_neighbors') is not True))
             or review.get('source_sha256')!=source_sha or p.get('span_confirmed') is not True
             or p.get('alignment_source') not in ('user_corrected','asr_accepted')
             or p.get('background_bed_path') or p.get('output_asr_variants') or p.get('segment_asr_variants')):
@@ -161,6 +180,11 @@ class MixProofRegistry:
             nested=review['complete_review']
             if (not isinstance(nested,dict) or nested!=derive_nested_review(p,{'before':nested.get('before'),'after':nested.get('after')})):
                 _fail('complete_review_invalid','Signed nested descriptor differs from complete review.')
+        if 'local_literal' in review:
+            if proof.get('local_literal')!=review['local_literal'] or 'donor' in proof:
+                _fail('delivery_proof_stale','Local literal descriptor differs from registered known mix proof.')
+        elif 'local_literal' in proof:
+            _fail('delivery_review_invalid','Registered local literal requires authenticated opt-in; no fallback.')
         if 'saved_donor' in review:
             donor=proof.get('donor') or {}
             if donor.get('descriptor')!=review['saved_donor']:
