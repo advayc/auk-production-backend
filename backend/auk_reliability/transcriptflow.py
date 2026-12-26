@@ -49,6 +49,7 @@ from __future__ import annotations
 import array, dataclasses, difflib, hashlib, json, math, shutil, sys, uuid, wave
 from pathlib import Path
 from .phrase import phrase_spans
+from .verified_delivery import bind_review, revoke_review
 from .core import EditorError, Limits, atomic_json, compare_transcript, normalized_tokens, sha256_file, utc_now, flow_key_create, flow_mac
 
 # Words below this ASR probability are flagged for review before their span can
@@ -191,6 +192,7 @@ class TranscriptSession:
         self.words = out
         self.corrected = True
         self._previews.clear()
+        revoke_review(self.flow_registry, self.session_id)
         self._confirmations.clear()  # stale confirmations must never survive a correction
         self._issued_candidates.clear()
         aligned = 0
@@ -407,7 +409,7 @@ class TranscriptSession:
 
     # -- step 5: verified edit parameters ----------------------------------------------
     def span_params(self, span_text: str, edited_span_text: str, *, operation: str = 'replace',
-                    confirmation_token: str | None = None) -> dict:
+                    confirmation_token: str | None = None, verified_mix_proof: str | None = None) -> dict:
         # Both session paths (user_corrected and asr_accepted) issue worker-registry-
         # bound evidence; without the worker's registry a session cannot issue span
         # edits at all. Checked first so no confirmation token is consumed on failure.
@@ -519,6 +521,13 @@ class TranscriptSession:
             payload['reviewed_span_words'] = params['reviewed_span_words']
         params['flow_evidence'] = {'session_id': self.session_id}
         params['flow_mac'] = flow_mac(key, payload)
+        if verified_mix_proof is not None:
+            if operation != 'replace':
+                raise EditorError('delivery_review_invalid', 'Verified delivery only supports localized replacement.')
+            params['delivery_review'], params['delivery_mac'] = bind_review(
+                self.flow_registry, self.session_id, key, params, verified_mix_proof, self._source_sha256)
+        else:
+            revoke_review(self.flow_registry, self.session_id)
         self._record('span', {'span': span_text, 'flagged_words': flagged,
                               'range': [start, end], 'alignment_source': params['alignment_source'],
                               'confirmed': True})
@@ -541,14 +550,28 @@ class TranscriptSession:
                          else result.get('technical_success'))
         qa = bool(getattr(result, 'automatic_qa_pass', None) if not isinstance(result, dict)
                   else result.get('automatic_qa_pass'))
+        delivery = getattr(result, 'verified_delivery', None) if not isinstance(result,dict) else result.get('verified_delivery')
+        require_delivery = ('delivery_review' in params or bool(getattr(result,'verified_delivery_required',False) if not isinstance(result,dict) else result.get('verified_delivery_required')))
+        processing_technical=technical
+        if require_delivery:
+            if technical and qa and isinstance(delivery,dict) and delivery.get('output_path') and Path(delivery['output_path']).is_file() and sha256_file(Path(delivery['output_path']))==delivery.get('mp3_sha256'):
+                delivery = dict(delivery)
+                out = delivery['output_path']
+            else:
+                out = None; technical = False; qa = False
         if technical and not out:
             raise EditorError('preview_missing_artifact', 'Preview succeeded but produced no output path.')
         self._previews[pid] = {'transcript_sha256': self._transcript_digest(), 'output_path': out,
                                'technical_success': technical, 'automatic_qa_pass': qa,
-                               'created_at': utc_now()}
+                               'created_at': utc_now(),
+                               'verified_delivery': delivery if require_delivery else None}
         self._record('preview', {'id': pid, 'technical_success': technical, 'automatic_qa_pass': qa})
-        return {'preview_id': pid, 'output_path': out, 'technical_success': technical,
-                'automatic_qa_pass': qa}
+        preview={'preview_id': pid, 'output_path': out, 'technical_success': technical,
+                 'automatic_qa_pass': qa}
+        if require_delivery:
+            preview.update(verified_delivery=bool(qa), processing_technical_success=processing_technical,
+                           reason=getattr(result,'reason',None) if not isinstance(result,dict) else result.get('reason'))
+        return preview
 
     def finalize(self, preview_id: str, destination) -> dict:
         entry = self._previews.get(preview_id)
@@ -561,10 +584,20 @@ class TranscriptSession:
         if dest == self.source:
             raise EditorError('finalize_over_source', 'Refusing to overwrite the session source audio.')
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(entry['output_path'], dest)
+        delivery=entry.get('verified_delivery')
+        if delivery:
+            from .core import atomic_bytes
+            audio=Path(entry['output_path']).read_bytes()
+            if dest.suffix.lower()!='.mp3' or hashlib.sha256(audio).hexdigest()!=delivery['mp3_sha256'] or not entry['automatic_qa_pass']:
+                raise EditorError('delivery_artifact_changed','Qualified MP3 changed or destination is not MP3.')
+            atomic_bytes(dest,audio)
+        else:
+            shutil.copyfile(entry['output_path'], dest)
         record = {'saved_to': str(dest), 'preview_id': preview_id,
                   'automatic_qa_pass': entry['automatic_qa_pass'],
                   'listening_review': 'unscored'}
+        if delivery:
+            record['mp3_sha256'] = delivery['mp3_sha256']
         self._record('finalize', record)
         return record
 

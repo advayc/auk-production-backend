@@ -14,6 +14,14 @@ def export_mp3_final(request_dir):
     result = json.loads((root / 'result.json').read_text())
     if not result.get('technical_success') or not result.get('automatic_qa_pass') or not result.get('output_path'):
         raise EditorError('export_not_ready', 'MP3 final export needs a technically valid, automatic-QA-passing edit.')
+    if result.get('verified_delivery_required'):
+        record=result.get('verified_delivery') or {}
+        target=Path(record.get('output_path','')).resolve()
+        wav=Path(result['output_path']).resolve()
+        if (root not in target.parents or root not in wav.parents or not target.is_file() or not wav.is_file()
+            or sha256_file(target)!=record.get('mp3_sha256') or sha256_file(wav)!=record.get('processing_wav_sha256')):
+            raise EditorError('delivery_artifact_changed','Qualified MP3 or processing WAV missing or changed; no re-encode.')
+        return record
     source = Path(result['output_path']).resolve()
     if source.suffix.lower() != '.wav' or root not in source.parents or not source.is_file():
         raise EditorError('export_source_invalid', 'Final export needs the request lossless WAV processing artifact.')
