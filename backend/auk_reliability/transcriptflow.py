@@ -410,7 +410,7 @@ class TranscriptSession:
     # -- step 5: verified edit parameters ----------------------------------------------
     def span_params(self, span_text: str, edited_span_text: str, *, operation: str = 'replace',
                     confirmation_token: str | None = None, verified_mix_proof: str | None = None, saved_donor_proof: dict | None = None,
-                    retime_neighbors: bool = False) -> dict:
+                    retime_neighbors: bool = False, complete_review_context: dict | None = None, local_literal_proof: dict | None = None) -> dict:
         # Both session paths (user_corrected and asr_accepted) issue worker-registry-
         # bound evidence; without the worker's registry a session cannot issue span
         # edits at all. Checked first so no confirmation token is consumed on failure.
@@ -522,14 +522,15 @@ class TranscriptSession:
             payload['reviewed_span_words'] = params['reviewed_span_words']
         params['flow_evidence'] = {'session_id': self.session_id}
         params['flow_mac'] = flow_mac(key, payload)
-        if (saved_donor_proof is not None or retime_neighbors) and verified_mix_proof is None:
+        if (saved_donor_proof is not None or retime_neighbors or complete_review_context is not None or local_literal_proof is not None) and verified_mix_proof is None:
             raise EditorError('delivery_review_invalid','Saved donor and retiming consent require verified mix proof.')
         if verified_mix_proof is not None:
             if operation != 'replace':
                 raise EditorError('delivery_review_invalid', 'Verified delivery only supports localized replacement.')
             params['delivery_review'], params['delivery_mac'] = bind_review(
                 self.flow_registry, self.session_id, key, params, verified_mix_proof, self._source_sha256,
-                saved_donor_proof=saved_donor_proof, retime_neighbors=retime_neighbors)
+                saved_donor_proof=saved_donor_proof, retime_neighbors=retime_neighbors,
+                complete_review_context=complete_review_context, local_literal_proof=local_literal_proof)
         else:
             revoke_review(self.flow_registry, self.session_id)
         self._record('span', {'span': span_text, 'flagged_words': flagged,

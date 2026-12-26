@@ -8,3 +8,5 @@ requires-python = ">=3.10"
 description = "AuK single-worker reliability and evaluation candidate"
 [tool.setuptools.packages.find]
 include = ["auk_reliability*"]
+[tool.setuptools.package-data]
+auk_reliability = ["local_literal_model_lock.json"]
