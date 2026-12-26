@@ -231,7 +231,7 @@ class ReliabilityWorker:
     elif mode=='transcript_editor':
      final=ad/'spliced.wav'
      _measured=p.get('changed_span_words') if p.get('alignment_source') in ('user_corrected','asr_accepted') else None
-     record['splice']=localized_transplant(full,out,self.gate.transcriber,float(start),float(end),src_txt,full_edited,final,measured_span=_measured,reviewed_span= p.get('reviewed_span_words') if _measured else None)
+     record['splice']=localized_transplant(full,out,self.gate.transcriber,float(start),float(end),src_txt,full_edited,final,measured_span=_measured,reviewed_span= p.get('reviewed_span_words') if _measured else None,allow_local_donor=(operation=='replace'))
      record['artifact_paths'].append(str(final))
      try:
       _seam_bounds=record['splice'].get('source_cut_seconds',[float(start),float(end)])
@@ -258,6 +258,13 @@ class ReliabilityWorker:
     record['technical_success']=True;technical=True
     if localized:
      qa=self.gate.check(full,final,active_plan);record['qa']=qa
+     if record.get('splice',{}).get('donor_alignment')=='unique_anchored_word':
+      observed=qa.get('checks',{}).get('transcript',{}).get('observed','')
+      if normalized_tokens(observed)!=normalized_tokens(full_edited):
+       qa['automatic_pass']=False
+       record['local_donor_final_exact_transcript']=False
+      else:
+       record['local_donor_final_exact_transcript']=True
     else:
      qa=self.gate.check(prepared,final,plan);record['qa']=qa
     qa_pass=qa['automatic_pass'];record['automatic_qa_pass']=qa_pass
