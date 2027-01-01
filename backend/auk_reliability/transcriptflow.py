@@ -46,7 +46,7 @@ Honesty contract:
   outside-interval PCM gates still run in the worker.
 """
 from __future__ import annotations
-import array, dataclasses, difflib, hashlib, json, math, shutil, sys, uuid, wave
+import array, copy, dataclasses, difflib, hashlib, json, math, shutil, sys, time, uuid, wave
 from pathlib import Path
 from .phrase import phrase_spans
 from .verified_delivery import bind_review, revoke_review
@@ -401,7 +401,7 @@ class TranscriptSession:
                                       'start': manifest_entry['start'], 'end': manifest_entry['end'],
                                       'slice_sha256': manifest_entry['slice_sha256'],
                                       'transcript_sha256': manifest_entry['transcript_sha256'],
-                                      'confirmed_at': utc_now()}
+                                      'confirmed_at': utc_now(), 'confirmed_monotonic': time.monotonic()}
         self._record('confirm_span', {'span': manifest_entry['span_text'],
                                       'range': [manifest_entry['start'], manifest_entry['end']],
                                       'slice_sha256': manifest_entry['slice_sha256']})
@@ -530,7 +530,9 @@ class TranscriptSession:
             params['delivery_review'], params['delivery_mac'] = bind_review(
                 self.flow_registry, self.session_id, key, params, verified_mix_proof, self._source_sha256,
                 saved_donor_proof=saved_donor_proof, retime_neighbors=retime_neighbors,
-                complete_review_context=complete_review_context, local_literal_proof=local_literal_proof)
+                complete_review_context=complete_review_context, local_literal_proof=local_literal_proof,
+                confirmation_evidence={'confirmed_monotonic':conf['confirmed_monotonic'],
+                                       'slice_sha256':conf['slice_sha256']})
         else:
             revoke_review(self.flow_registry, self.session_id)
         self._record('span', {'span': span_text, 'flagged_words': flagged,
@@ -576,7 +578,53 @@ class TranscriptSession:
         if require_delivery:
             preview.update(verified_delivery=bool(qa), processing_technical_success=processing_technical,
                            reason=getattr(result,'reason',None) if not isinstance(result,dict) else result.get('reason'))
+            attempts=getattr(result,'attempts',None) if not isinstance(result,dict) else result.get('attempts')
+            offer=attempts[-1].get('duration_recovery') if attempts else None
+            if (not qa and preview['reason']=='transplant_duration_mismatch' and isinstance(offer,dict)
+                    and offer.get('requires_fresh_explicit_retime_review') is True):
+                self._previews[pid]['duration_recovery']={'offer':copy.deepcopy(offer),'params':copy.deepcopy(params),
+                                                         'received_monotonic':time.monotonic()}
+                preview['duration_recovery_available']={k:copy.deepcopy(offer[k]) for k in
+                    ('source_word_samples','donor_word_samples','authorized_samples','actual_flank_fit_ratios')}
         return preview
+
+    def retry_duration_mismatch(self, run_edit, failed_preview_id: str, *, confirmation_token: str,
+                                retime_neighbors: bool) -> dict:
+        """Explicit HOST action: reuse one immutable failed donor after fresh listening.
+
+        The host must obtain a new confirmation for the exact original reviewed
+        selection, AND ask permission to retime the original neighboring words
+        within that selection. Do not implicitly invoke this from preview().
+        The worker, not this convenience API, enforces both MACs and one-use proof.
+        """
+        entry=self._previews.get(failed_preview_id)
+        recovery=(entry or {}).get('duration_recovery')
+        if (not recovery or entry['transcript_sha256']!=self._transcript_digest()
+                or retime_neighbors is not True):
+            raise EditorError('duration_recovery_review_required',
+                              'Use a current failed preview and explicitly consent to bounded neighboring-word retiming.')
+        conf=self._confirmations.get(confirmation_token or '')
+        p=recovery['params'];offer=recovery['offer']
+        if not conf or conf['confirmed_monotonic']<=recovery['received_monotonic']:
+            raise EditorError('duration_recovery_review_required','Confirm the exact selected audio again after seeing the recovery offer.')
+        if (conf['span_text']!=p['segment_text'] or
+                (conf['start'],conf['end'])!=(float(p['segment_start_seconds']),float(p['segment_end_seconds']))):
+            raise EditorError('duration_recovery_review_required','Recovery review must be for the exact same selection; do not widen or change the edit.')
+        # Atomically take this host-side offer before issuing another review.
+        # Concurrent clicks cannot both supersede the session's delivery nonce;
+        # the worker additionally consumes the new registry proof on claim.
+        if entry.pop('duration_recovery',None) is not recovery:
+            raise EditorError('duration_recovery_review_required','This recovery offer is already being used.')
+        fresh=self.span_params(p['segment_text'],p['edited_segment_text'],confirmation_token=confirmation_token,
+                               verified_mix_proof=offer['proof_id'],saved_donor_proof=offer['saved_donor_proof'],
+                               retime_neighbors=True)
+        # Preserve the exact original flow/session and requested words. No
+        # caller-supplied donor, source path, or new target is accepted here.
+        if any(p.get(k)!=fresh.get(k) for k in ('flow_mac','flow_evidence','original_text','replacement_text')):
+            raise EditorError('duration_recovery_review_required','Recovery differs from the failed request; start a new edit.')
+        for key in ('rights_confirmed','profile','seed'):
+            if key in p:fresh[key]=p[key]
+        return self.preview(run_edit,'replace',fresh)
 
     def finalize(self, preview_id: str, destination) -> dict:
         entry = self._previews.get(preview_id)

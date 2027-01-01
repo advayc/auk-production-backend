@@ -35,14 +35,28 @@ class Result:
 
 class ReliabilityWorker:
  """Single-worker backend with bounded retries and isolated request artifacts."""
- def __init__(self, adapter, root, *, limits=Limits(), semantic_gate=None, runtime_profile=None, max_attempts=3, verified_delivery=False, experimental_saved_donor=False, experimental_complete_review=False, experimental_local_literal=False, local_literal_adapter=None):
+ def __init__(self, adapter, root, *, limits=Limits(), semantic_gate=None, runtime_profile=None, max_attempts=3, verified_delivery=False, experimental_saved_donor=False, experimental_complete_review=False, experimental_local_literal=False, local_literal_adapter=None, experimental_short_word_recovery=False, experimental_duration_recovery=False, experimental_acoustic_timing=False, acoustic_aligner=None):
   if max_attempts not in (1,2,3): raise ValueError('max_attempts must be 1-3')
   self.adapter=adapter;self.root=Path(root);self.root.mkdir(parents=True,exist_ok=True)
   self.limits=limits;self.gate=semantic_gate or SemanticQAGate();self.runtime_profile=runtime_profile or {}
+  # Donor-recovery research must not change the default production retry path.
+  self.experimental_short_word_recovery_enabled=(experimental_short_word_recovery is True)
   self.verified_delivery_enabled=(verified_delivery is True)
+  self.experimental_acoustic_timing_enabled=(experimental_acoustic_timing is True)
+  self.acoustic_aligner=acoustic_aligner
+  if self.experimental_acoustic_timing_enabled:
+   if (self.verified_delivery_enabled or not callable(acoustic_aligner) or
+       self.gate.transcriber is None or self.gate.speaker_verifier is None or
+       self.gate.speaker_threshold!=.75 or self.gate.max_text_error!=0):
+    raise ValueError('Acoustic timing requires private ordinary path, host aligner and strict QA.')
+  elif acoustic_aligner is not None:
+   raise ValueError('Acoustic aligner requires explicit host experiment opt-in.')
   self.experimental_saved_donor_enabled=(experimental_saved_donor is True)
   if self.experimental_saved_donor_enabled and not self.verified_delivery_enabled:
    raise ValueError('Saved donor requires the verified delivery server flag.')
+  self.experimental_duration_recovery_enabled=(experimental_duration_recovery is True)
+  if self.experimental_duration_recovery_enabled and not (self.verified_delivery_enabled and self.experimental_saved_donor_enabled):
+   raise ValueError('Duration recovery requires verified delivery and saved donor server flags.')
   self.experimental_complete_review_enabled=(experimental_complete_review is True)
   if self.experimental_complete_review_enabled and not (self.verified_delivery_enabled and self.experimental_saved_donor_enabled):
    raise ValueError('Complete review requires verified delivery and saved donor server flags.')
@@ -83,7 +97,9 @@ class ReliabilityWorker:
   self.deadline=time.monotonic()+budget_seconds
  def edit_audio(self, input_audio, mode, operation, parameters):
   if not self.lock.acquire(False): raise EditorError('worker_busy','One edit already runs in this worker.')
-  try: return self._edit(input_audio,mode,operation,parameters)
+  try:
+   if self.mix_proofs is not None:self.mix_proofs.prune_duration_recoveries()
+   return self._edit(input_audio,mode,operation,parameters)
   finally:self.lock.release()
  def _edit(self, input_audio, mode, operation, p):
   # v033: evidence-bounded scope for nonverbal_remove (see core.scoped_limits); all
@@ -117,7 +133,8 @@ class ReliabilityWorker:
      raise EditorError('complete_review_invalid','Complete review limited to short original utterances at most five seconds.')
    proof=self.mix_proofs.claim(p,digest,self.flow_registry,allow_saved_donor=self.experimental_saved_donor_enabled,
                                allow_complete_review=self.experimental_complete_review_enabled,
-                               allow_local_literal=self.experimental_local_literal_enabled)
+                               allow_local_literal=self.experimental_local_literal_enabled,
+                               allow_duration_recovery=self.experimental_duration_recovery_enabled)
    bed=proof['paths']['bed']
   if bed and (not localized or operation!='replace'):
    raise EditorError('remix_scope_invalid','A supplied background bed is supported only for localized replacement on isolated dry voice.')
@@ -163,7 +180,7 @@ class ReliabilityWorker:
    plan_full=plan_request(mode,operation,full_params,full_duration,limits)
    gen_input=full;active_plan=plan_full
    exact_donor=None
-   if operation=='replace':
+   if self.experimental_short_word_recovery_enabled and operation=='replace':
     before=normalized_tokens(seg_txt); after=normalized_tokens(p['edited_segment_text'])
     if len(before)==len(after):
      differences=[(a,b) for a,b in zip(before,after) if a!=b]
@@ -255,14 +272,21 @@ class ReliabilityWorker:
     # No candidate passed: keep the evaluation on record and fall through to the vendor path.
     record['failure_reason']='trim_no_candidate_passed'
     atomic_json(folder/'trim-delete.json',record)
+  exact_donor_used=False
   for number in range(1,self.max_attempts+1):
    if self.deadline is not None and time.monotonic()>=self.deadline:
     raise WallClockAbort(f'Wall-clock budget exhausted before attempt {number} of request {rid}.')
    if hasattr(self.adapter,'deadline'):self.adapter.deadline=self.deadline
    ad=folder/f'attempt-{number:02d}';ad.mkdir();began=time.monotonic()
-   if localized and number>1 and exact_donor is not None and reason in (
-     'transplant_generation_mismatch','qa_failed'):
-    active_plan=exact_donor
+   # Never let an alternative prompt stick across later attempts. A speaker-only
+   # failure or transport failure is not evidence of a wrong word.
+   active_plan=dict(plan_full if localized else plan)
+   previous=attempts[-1] if attempts else {}
+   text_failed=(reason=='transplant_generation_mismatch' or (reason=='qa_failed' and
+     (previous.get('qa',{}).get('checks',{}).get('transcript',{}).get('passed') is False
+       or previous.get('local_donor_final_exact_transcript') is False)))
+   if localized and number>1 and exact_donor is not None and not exact_donor_used and text_failed:
+    active_plan=dict(exact_donor);exact_donor_used=True
    active_plan['seed']=(p.get('seed',42)+number-1)%(2**31)
    record={'attempt':number,'seed':active_plan['seed'],'model_profile':profile,'runtime_profile':self.runtime_profile,
       'started_at':utc_now(),'technical_success':False,'automatic_qa_pass':False,'failure_reason':None,
@@ -284,7 +308,32 @@ class ReliabilityWorker:
     elif mode=='transcript_editor':
      final=ad/'spliced.wav'
      _measured=p.get('changed_span_words') if p.get('alignment_source') in ('user_corrected','asr_accepted') else None
-     record['splice']=localized_transplant(full,out,self.gate.transcriber,float(start),float(end),src_txt,full_edited,final,measured_span=_measured,reviewed_span= p.get('reviewed_span_words') if _measured else None,allow_local_donor=(operation=='replace'))
+     try:
+      record['splice']=localized_transplant(full,out,self.gate.transcriber,float(start),float(end),src_txt,full_edited,final,measured_span=_measured,reviewed_span= p.get('reviewed_span_words') if _measured else None,allow_local_donor=(self.experimental_short_word_recovery_enabled and operation=='replace'))
+     except EditorError as exc:
+      if (self.experimental_acoustic_timing_enabled and not qualified and
+          not self.verified_delivery_enabled and operation=='replace' and
+          p.get('alignment_source') not in ('user_corrected','asr_accepted') and
+          not any(k in p for k in ('changed_span_words','reviewed_span_words','delivery_review','delivery_mac')) and
+          exc.code=='transplant_duration_mismatch'):
+       from .acoustic_timing_recovery import acoustic_candidate
+       try:
+        record['splice']=acoustic_candidate(full,out,float(start),float(end),src_txt,full_edited,final,
+             asr=self.gate.transcriber,aligner=self.acoustic_aligner,prior_error=exc.code)
+       except EditorError as recovery_exc:
+        record['acoustic_timing_rejected']=recovery_exc.code
+        raise exc
+      elif (self.experimental_duration_recovery_enabled and qualified and exc.code=='transplant_duration_mismatch'
+          and getattr(exc,'exact_donor_fit_rejected',False) is True):
+       # No edit or delivery occurs here. Only a private, same-request donor
+       # snapshot can be offered for a fresh explicit host action.
+       try:
+        record['duration_recovery']=self._offer_duration_recovery(full,out,p,proof,full_edited,rid)
+       except Exception as offer_exc:
+        record['duration_recovery_unavailable']=getattr(offer_exc,'code',type(offer_exc).__name__)
+       raise
+      else:
+       raise
      record['artifact_paths'].append(str(final))
      try:
       _seam_bounds=record['splice'].get('source_cut_seconds',[float(start),float(end)])
@@ -320,6 +369,10 @@ class ReliabilityWorker:
        record['local_donor_final_exact_transcript']=True
     else:
      qa=self.gate.check(prepared,final,plan);record['qa']=qa
+    if record.get('splice',{}).get('experimental')=='independent_acoustic_timing_research_only':
+     checks=qa.get('checks',{})
+     if normalized_tokens(checks.get('transcript',{}).get('observed',''))!=normalized_tokens(full_edited) or not checks.get('speaker',{}).get('passed'):
+      qa['automatic_pass']=False
     qa_pass=qa['automatic_pass'];record['automatic_qa_pass']=qa_pass
     if qa_pass:
      if bed:
@@ -327,6 +380,10 @@ class ReliabilityWorker:
       record['remix']=remix_aligned_bed(full,final,bed,mixed,float(start),float(end))
       record['artifact_paths'].append(str(mixed))
       final=mixed
+     if record.get('splice',{}).get('experimental')=='independent_acoustic_timing_research_only':
+      from .acoustic_timing_recovery import qualify_acoustic_preview
+      record['acoustic_preview']=qualify_acoustic_preview(ad,full,final,self.gate,full_edited,limits.ffmpeg_timeout)
+      record['artifact_paths'].extend([record['acoustic_preview']['path'],record['acoustic_preview']['decoded_path']])
      if qualified:
       delivery_record=qualify_mp3(ad,ad/'spliced.wav',final,proof,p['changed_span_words'][0],self.gate,full_edited)
       record['verified_delivery']=delivery_record
@@ -388,6 +445,26 @@ class ReliabilityWorker:
     'quality_review_required':True,'human_listening':'unscored','export_record':str(folder/'final-export.json')})
   return result
 
+ def _offer_duration_recovery(self,full,donor,p,proof,expected,rid):
+  from .saved_donor import inspect_saved_donor
+  if self.deadline is not None and time.monotonic()>=self.deadline:
+   raise WallClockAbort('No budget remaining to inspect duration recovery.')
+  self.mix_proofs.recheck(proof)
+  donor_sha=sha256_file(donor);source_sha=sha256_file(full)
+  timing=inspect_saved_donor(len(_read_mono(full)),len(_read_mono(donor)),p,
+    self.gate.transcriber(full),self.gate.transcriber(donor),expected,retime_neighbors=True)
+  if (timing['route']!='exact_full_donor' or sha256_file(donor)!=donor_sha
+      or sha256_file(full)!=source_sha or _read_mono(full)!=_read_mono(proof['paths']['dry'])):
+   raise EditorError('delivery_proof_stale','Exact original source or generated donor changed during inspection.')
+  if self.deadline is not None and time.monotonic()>=self.deadline:
+   raise WallClockAbort('No budget remaining to register duration recovery.')
+  proof_id,descriptor=self.mix_proofs.register_duration_recovery(proof,donor,p,rid,donor_sha,timing,self.flow_registry)
+  return {'proof_id':proof_id,'saved_donor_proof':descriptor,'failed_request_id':rid,
+          'source_word_samples':timing['source_word_samples'],'donor_word_samples':timing['donor_word_samples'],
+          'authorized_samples':timing['authorized_samples'],
+          'actual_flank_fit_ratios':timing['flank_budget']['actual_flank_fit_ratios'],
+          'requires_fresh_explicit_retime_review':True}
+
  def _saved_donor(self,folder,rid,full,bed,p,proof,expected,profile,began):
   from .saved_donor import run_saved_donor
   ad=folder/'attempt-01';ad.mkdir(mode=0o700 if 'local_literal' in p['delivery_review'] else 0o777)
@@ -423,6 +500,8 @@ class ReliabilityWorker:
     proof['donor']={'descriptor':{'donor_id':local['token_id'],'donor_sha256':generation['output_sha256']},'path':donor}
     record['local_raw_donor_asr']=raw
    saved=proof['donor']
+   if 'duration_recovery' in proof:
+    record['duration_recovery_from']=proof['duration_recovery']['failed_request_id']
    donor=saved['path']
    if sha256_file(donor)!=saved['descriptor']['donor_sha256']:
     raise EditorError('delivery_proof_stale','Registered donor changed before use.')
@@ -439,11 +518,22 @@ class ReliabilityWorker:
                        retime_neighbors=p['delivery_review']['retime_neighbors'])
    if sha256_file(donor)!=saved['descriptor']['donor_sha256']:
     raise EditorError('delivery_proof_stale','Registered donor changed during use.')
+   if 'duration_recovery' in proof:
+    inspected=proof['duration_recovery']['timing']
+    if any(edit.get(k)!=v for k,v in inspected.items()):
+     raise EditorError('delivery_review_invalid','Recovery timing changed from the inspected and acknowledged offer.')
    record['saved_donor']={**saved['descriptor'],**edit}
    record['artifact_paths'].append(str(dry))
    authorized=tuple(edit['authorized_samples'])
    if p['delivery_review']['retime_neighbors']:
-    bounds=authorized
+    # Derive authorization independently from authenticated measured context;
+    # NEVER use the helper's returned support as the authority.
+    words=active.get('reviewed_span_words',{}).get('words',[])
+    if len(words)!=5:raise EditorError('delivery_review_invalid','Five authenticated measured review words required.')
+    bounds=tuple(round(float(word[key])*24000) for word,key in ((words[0],'start'),(words[-1],'end')))
+    selected_bounds=tuple(round(float(active[key])*24000) for key in ('segment_start_seconds','segment_end_seconds'))
+    if authorized!=bounds or not 0<=selected_bounds[0]<=bounds[0]<bounds[1]<=selected_bounds[1]<=proof['frames']:
+     raise EditorError('delivery_review_invalid','Saved donor returned support outside authenticated measured context.')
     if nested is not None and list(bounds)!=nested['nested_samples']:
      raise EditorError('complete_review_invalid','Saved donor changed outside nested authorization.')
    else:
@@ -481,7 +571,13 @@ class ReliabilityWorker:
   return result
  def close(self):
   if self.lockfile.closed:return
-  self.adapter.stop();fcntl.flock(self.lockfile,fcntl.LOCK_UN);self.lockfile.close()
+  try:
+   if self.mix_proofs is not None:self.mix_proofs.prune_duration_recoveries(all_unused=True)
+   self.adapter.stop()
+  finally:
+   fcntl.flock(self.lockfile,fcntl.LOCK_UN);self.lockfile.close()
+  if self.mix_proofs is not None and any('duration_recovery' in p for p in self.mix_proofs.pending.values()):
+   raise EditorError('duration_recovery_cleanup_failed','Revoked recovery snapshots could not be removed; private artifact cleanup required.')
 
 _default_worker=None
 

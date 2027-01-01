@@ -23,9 +23,32 @@ def _state_path(root, session_id):
     return Path(root) / (session_id + '.delivery.json')
 
 
+def _recovery_path(root,session_id):
+    return _state_path(root,session_id).with_name(session_id+'.duration-recovery.json')
+
+
+def _marker_matches(path,proof_id):
+    try:
+        return json.loads(path.read_text())=={'proof_id':proof_id}
+    except (OSError,ValueError):
+        return False
+
+
 def revoke_review(root, session_id):
     if root is not None:
         _state_path(root, session_id).unlink(missing_ok=True)
+        # Revokes unused duration-recovery offers even after correction and
+        # reverting to identical text. The worker prunes their snapshots.
+        _recovery_path(root,session_id).unlink(missing_ok=True)
+
+
+def _valid_confirmation(conf):
+    return (isinstance(conf,dict) and set(conf)=={'confirmed_monotonic','slice_sha256'}
+        and type(conf['confirmed_monotonic']) in (float,int)
+        and math.isfinite(conf['confirmed_monotonic'])
+        and 0<=conf['confirmed_monotonic']<=time.monotonic()
+        and isinstance(conf['slice_sha256'],str)
+        and re.fullmatch(r'[0-9a-f]{64}',conf['slice_sha256']) is not None)
 
 
 def delivery_payload(parameters, evidence):
@@ -37,13 +60,17 @@ def delivery_payload(parameters, evidence):
             'review': evidence}
 
 
-def bind_review(root, session_id, key, parameters, proof_id, source_sha, *, saved_donor_proof=None, retime_neighbors=False, complete_review_context=None, local_literal_proof=None):
+def bind_review(root, session_id, key, parameters, proof_id, source_sha, *, saved_donor_proof=None, retime_neighbors=False, complete_review_context=None, local_literal_proof=None, confirmation_evidence=None):
     if not isinstance(proof_id, str) or not re.fullmatch(r'[0-9a-f]{32}', proof_id):
         _fail('delivery_proof_invalid', 'Use the proof ID issued by the worker.')
     evidence = {'proof_id':proof_id, 'source_sha256':source_sha, 'nonce':uuid.uuid4().hex,
                 'operation':'replace', 'retime_neighbors':retime_neighbors}
     if type(retime_neighbors) is not bool or (retime_neighbors and saved_donor_proof is None and local_literal_proof is None):
         _fail('delivery_review_invalid','Explicit retiming consent requires an authenticated donor review.')
+    if confirmation_evidence is not None:
+        if not _valid_confirmation(confirmation_evidence):
+            _fail('delivery_review_invalid','Invalid host confirmation evidence.')
+        evidence['confirmation']=dict(confirmation_evidence)
     if saved_donor_proof is not None:
         if (not isinstance(saved_donor_proof,dict) or set(saved_donor_proof)!= {'donor_id','donor_sha256'}
             or not re.fullmatch(r'[0-9a-f]{32}',str(saved_donor_proof['donor_id']))
@@ -64,6 +91,13 @@ def bind_review(root, session_id, key, parameters, proof_id, source_sha, *, save
     mac = flow_mac(key, delivery_payload(parameters, evidence))
     atomic_json(_state_path(root, session_id), {'review':evidence, 'mac':mac, 'issued':time.time()})
     return evidence,mac
+
+
+def _recovery_binding(parameters):
+    """The exact failed session/edit, excluding the consumed delivery nonce."""
+    payload=delivery_payload(parameters,None)
+    del payload['review']
+    return payload
 
 
 def verify_exact_sum(dry, bed, mixed):
@@ -131,6 +165,79 @@ class MixProofRegistry:
             target.unlink(missing_ok=True)
             raise
 
+    def register_duration_recovery(self, original, donor, parameters, request_id, donor_sha, timing, flow_registry):
+        """Host-only: snapshot one donor from an already-consumed ordinary request.
+
+        The new proof cannot be claimed until the original session issues a fresh
+        MAC-bound review, explicitly consenting to neighbor retime. Never renew the
+        old proof or accept a candidate path from a request parameter.
+        """
+        self.recheck(original)
+        binding=_recovery_binding(parameters)
+        confirmation=parameters['delivery_review'].get('confirmation')
+        if not _valid_confirmation(confirmation):
+            _fail('delivery_review_invalid','Recovery requires an original authenticated reviewed-slice confirmation.')
+        # One outstanding offer per session. Expired or revoked offers are
+        # removed from pending state and only their unused private snapshots.
+        self.prune_duration_recoveries()
+        for pid,item in list(self.pending.items()):
+            prior=item.get('duration_recovery')
+            if prior and prior['binding']['session_id']==binding['session_id']:
+                self._discard_duration_recovery(pid)
+        if sha256_file(donor)!=donor_sha:
+            _fail('delivery_proof_stale','Original generation changed after inspection.')
+        proof_id=self.register(original['paths']['dry'],original['paths']['bed'],original['paths']['original_mix'])
+        try:
+            proof=self.pending[proof_id]
+            if proof['hashes']!=original['hashes'] or proof['frames']!=original['frames']:
+                _fail('delivery_proof_stale','Recovered source differs from original mix proof.')
+            descriptor=self.register_donor(proof_id,donor)
+            if descriptor['donor_sha256']!=donor_sha:
+                _fail('delivery_proof_stale','Recovered donor differs from inspected generation.')
+            marker=_recovery_path(flow_registry,binding['session_id'])
+            proof['duration_recovery']={'binding':binding,'failed_request_id':request_id,
+                'original_slice_sha256':confirmation['slice_sha256'],'marker':marker,
+                'timing':{k:list(timing[k]) for k in ('source_word_samples','donor_word_samples','authorized_samples')}}
+            atomic_json(marker,{'proof_id':proof_id})
+            proof['duration_recovery']['offered_monotonic']=time.monotonic()
+            return proof_id,descriptor
+        except Exception:
+            if 'duration_recovery' in self.pending.get(proof_id,{}):
+                self._discard_duration_recovery(proof_id)
+            else:
+                self.pending.pop(proof_id,None)
+                shutil.rmtree(self.root/proof_id,ignore_errors=True)
+            raise
+
+    def _discard_duration_recovery(self,proof_id):
+        proof=self.pending.get(proof_id)
+        if not proof or 'duration_recovery' not in proof:
+            return
+        # Only IDs minted by register(), only unconsumed recovery snapshots.
+        # Never delete the consumed original proof or a claimed delivery asset.
+        if not isinstance(proof_id,str) or not re.fullmatch(r'[0-9a-f]{32}',proof_id):
+            _fail('delivery_proof_invalid','Invalid registry-owned recovery proof id.')
+        recovery=proof['duration_recovery']
+        if _marker_matches(recovery['marker'],proof_id):
+            recovery['marker'].unlink(missing_ok=True)
+        directory=self.root/proof_id
+        try:
+            if directory.is_symlink():directory.unlink(missing_ok=True)
+            else:shutil.rmtree(directory)
+        except FileNotFoundError:pass
+        except OSError:
+            # The marker is revoked; retain pending state for subsequent
+            # cleanup instead of orphaning an unused private directory.
+            return
+        del self.pending[proof_id]
+
+    def prune_duration_recoveries(self,*,all_unused=False):
+        for pid,item in list(self.pending.items()):
+            recovery=item.get('duration_recovery')
+            if recovery and (all_unused or time.monotonic()-item['issued']>TTL_SECONDS
+                    or not _marker_matches(recovery['marker'],pid)):
+                self._discard_duration_recovery(pid)
+
     def register_local_literal(self,proof_id,adapter_sha256):
         proof=self.pending.get(proof_id)
         if proof is None or time.monotonic()-proof['issued']>TTL_SECONDS or 'donor' in proof or 'local_literal' in proof:
@@ -141,7 +248,7 @@ class MixProofRegistry:
         proof['local_literal']=descriptor
         return dict(descriptor)
 
-    def claim(self, parameters, source_sha, flow_registry, *, allow_saved_donor=False, allow_complete_review=False, allow_local_literal=False):
+    def claim(self, parameters, source_sha, flow_registry, *, allow_saved_donor=False, allow_complete_review=False, allow_local_literal=False, allow_duration_recovery=False):
         p=parameters
         review=p.get('delivery_review')
         sid=(p.get('flow_evidence') or {}).get('session_id')
@@ -173,9 +280,25 @@ class MixProofRegistry:
         measured=p.get('changed_span_words')
         if not isinstance(measured,list) or len(measured)!=1 or normalized_tokens(measured[0].get('word',''))!=[before[diffs[0]]]:
             _fail('delivery_review_invalid','Established changed-word timing required; no neighbor retiming authorized.')
+        self.prune_duration_recoveries()
         proof=self.pending.get(review.get('proof_id'))
         if proof is None or time.monotonic()-proof['issued']>TTL_SECONDS or proof['hashes']['dry']!=source_sha:
             _fail('delivery_proof_stale','Known aligned source/bed proof is missing, expired, or for another source.')
+        recovery=proof.get('duration_recovery')
+        if recovery:
+            confirmation=review.get('confirmation')
+            if (not allow_duration_recovery or review.get('retime_neighbors') is not True
+                    or 'saved_donor' not in review or 'complete_review' in review or 'local_literal' in review
+                    or _recovery_binding(p)!=recovery['binding']):
+                _fail('delivery_review_invalid','Duration recovery requires a new explicit retime review for the same failed edit and session.')
+            # This evidence is created by TranscriptSession from the actual
+            # consumed confirmation token, then authenticated in delivery_mac.
+            # A separately confirmed token from before the failure cannot be
+            # used directly through span_params() to bypass fresh review.
+            if (not _valid_confirmation(confirmation)
+                    or confirmation['confirmed_monotonic']<=recovery['offered_monotonic']
+                    or confirmation['slice_sha256']!=recovery['original_slice_sha256']):
+                _fail('delivery_review_invalid','Duration recovery requires post-offer confirmation of the exact original reviewed audio slice.')
         if 'complete_review' in review:
             nested=review['complete_review']
             if (not isinstance(nested,dict) or nested!=derive_nested_review(p,{'before':nested.get('before'),'after':nested.get('after')})):
@@ -198,6 +321,8 @@ class MixProofRegistry:
         # Consume before inference. No caller-selected retry/reuse of accepted evidence.
         state_path.unlink()
         del self.pending[review['proof_id']]
+        if recovery and _marker_matches(recovery['marker'],review['proof_id']):
+            recovery['marker'].unlink(missing_ok=True)
         return proof
 
     @staticmethod

@@ -112,12 +112,8 @@ def _apply_seams(source,lo,hi,patch):
     return edited
 
 
-def splice_saved_donor(source,donor,parameters,source_asr,donor_asr,expected,*,retime_neighbors=False):
-    """Pure single-candidate PCM transform derived only from authenticated context."""
-    import numpy as np
-    v=np.asarray(source);d=np.asarray(donor)
-    if any(x.ndim!=1 or x.dtype.kind!='i' or x.dtype.itemsize<2 or not len(x) or x.min()<-32768 or x.max()>32767 for x in (v,d)):
-        _fail('Signed mono PCM16-scale samples required.')
+def inspect_saved_donor(source_frames,donor_frames,parameters,source_asr,donor_asr,expected,*,retime_neighbors=False):
+    """Validate exact words/timing and calculate support only; never modify audio."""
     old,new=map(normalized_tokens,(parameters['source_text'],expected))
     before,after=map(normalized_tokens,(parameters['segment_text'],parameters['edited_segment_text']))
     diff=[i for i,(a,b) in enumerate(zip(before,after)) if a!=b]
@@ -127,7 +123,7 @@ def splice_saved_donor(source,donor,parameters,source_asr,donor_asr,expected,*,r
     if type(ix) is not int or ix<0 or _hits(old,before)!=[ix] or _hits(new,after)!=[ix]:
         _fail('Reviewed word context and occurrence must be unique.')
     if new!=old[:ix]+after+old[ix+5:]:_fail('Replacement affects other source words.')
-    sw,dw=_strict_words(source_asr,len(v)),_strict_words(donor_asr,len(d))
+    sw,dw=_strict_words(source_asr,source_frames),_strict_words(donor_asr,donor_frames)
     if [w['word'] for w in sw]!=old:_fail('Raw full source ASR differs from checked transcript.')
     dt=[w['word'] for w in dw]
     if dt==new:di=ix;route='exact_full_donor'
@@ -154,16 +150,33 @@ def splice_saved_donor(source,donor,parameters,source_asr,donor_asr,expected,*,r
     span=(round(float(parameters['segment_start_seconds'])*SAMPLE_RATE),
           round(float(parameters['segment_end_seconds'])*SAMPLE_RATE))
     if not span[0]<=outer[0]<lo<hi<outer[1]<=span[1]:_fail('Outer support is not inside exact reviewed selection.')
-    token=d[dl:dh]
     proof={'route':route,'source_word_samples':[lo,hi],'donor_word_samples':[dl,dh],
            'fade_ms':6,'gain':1.,'retime_neighbors':retime_neighbors}
     if not retime_neighbors:
         if hi-lo!=dh-dl:_fail('Equal duration required; no permission to retime neighbors.')
-        support=(lo,hi);patch=token
+        support=(lo,hi)
     else:
         support=outer;l,r=outer
-        left,right=v[l:lo],v[hi:r]
-        budget=allocate_flanks(len(left),len(right),hi-lo,len(token))
+        proof['flank_budget']=allocate_flanks(lo-l,r-hi,hi-lo,dh-dl)
+    proof['authorized_samples']=list(support)
+    return proof
+
+
+def splice_saved_donor(source,donor,parameters,source_asr,donor_asr,expected,*,retime_neighbors=False):
+    """Pure single-candidate PCM transform derived only from authenticated context."""
+    import numpy as np
+    v=np.asarray(source);d=np.asarray(donor)
+    if any(x.ndim!=1 or x.dtype.kind!='i' or x.dtype.itemsize<2 or not len(x) or x.min()<-32768 or x.max()>32767 for x in (v,d)):
+        _fail('Signed mono PCM16-scale samples required.')
+    proof=inspect_saved_donor(len(v),len(d),parameters,source_asr,donor_asr,expected,
+                              retime_neighbors=retime_neighbors)
+    lo,hi=proof['source_word_samples'];dl,dh=proof['donor_word_samples']
+    support=tuple(proof['authorized_samples']);token=d[dl:dh]
+    if not retime_neighbors:
+        patch=token
+    else:
+        l,r=support;left,right=v[l:lo],v[hi:r]
+        budget=proof['flank_budget']
         lt,rt=budget['flank_render_samples'];ln,_=budget['net_flank_budgets'];k=FADE_SAMPLES
         lf,rf=_fit_wsola(left,lt),_fit_wsola(right,rt)
         w=(1-np.cos(np.linspace(0,np.pi,k)))/2
@@ -171,9 +184,7 @@ def splice_saved_donor(source,donor,parameters,source_asr,donor_asr,expected,*,r
                               token[-k:]*(1-w)+rf[:k]*w,rf[k:]])
         if len(patch)!=r-l or not np.array_equal(patch[ln+k:ln+len(token)-k],token[k:-k]):
             _fail('Native target interior or frame budget changed.')
-        proof['flank_budget']=budget
     edited=_apply_seams(v,*support,patch)
-    proof['authorized_samples']=list(support)
     return edited,proof
 
 

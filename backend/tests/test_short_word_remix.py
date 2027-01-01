@@ -59,6 +59,7 @@ class ShortWordTests(unittest.TestCase):
                     calls.append(dict(plan))
                     return {"audio": base64.b64encode(donor.read_bytes()).decode()}, {}
             worker = ReliabilityWorker(Adapter(), root / "runs", max_attempts=2,
+                                        experimental_short_word_recovery=True,
                                         semantic_gate=SemanticQAGate(asr, lambda *_: .95))
             try:
                 result = worker.edit_audio(dry, "transcript_editor", "replace",

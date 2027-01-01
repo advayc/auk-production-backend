@@ -612,8 +612,12 @@ def localized_transplant(source: Path, generation: Path, transcriber, start: flo
                     prefix, suffix, s1i, m, start, end,
                     lo_f, hi_f, prev_f, w0f, pad_pre, pad_post, crossfade)
             if fitted is None:
-                raise EditorError('transplant_duration_mismatch',
+                exc=EditorError('transplant_generation_mismatch' if local_donor else 'transplant_duration_mismatch',
                                   'The donor speech and safe surrounding room cannot fit inside the verified interval without clipping words or changing protected audio. Review a different interval explicitly, try another donor, or choose whole_clip scope; no boundaries were changed.')
+                # Distinguish this exact donor-fit rejection from final-frame or
+                # other duration errors. It is still terminal on the ordinary route.
+                exc.exact_donor_fit_rejected=not local_donor
+                raise exc
             borrowed = isinstance(fitted, dict)
             room_evidence = {k: fitted[k] for k in ('room_source_seconds', 'room_rms_ratio', 'strict_room_validation', 'room_peak_pcm16') if k in fitted} if borrowed else {}
             if borrowed:
