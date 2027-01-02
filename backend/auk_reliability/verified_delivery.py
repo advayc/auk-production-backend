@@ -11,6 +11,7 @@ from .transplant import _read_mono, _write_mono, SAMPLE_RATE
 from .complete_review import derive_nested_review
 
 TTL_SECONDS = 900
+FULL_SENTENCE_REFERENCE_MODE = 'complete_original_dry_full_sentence_context'
 
 
 def _fail(code, message):
@@ -60,11 +61,16 @@ def delivery_payload(parameters, evidence):
             'review': evidence}
 
 
-def bind_review(root, session_id, key, parameters, proof_id, source_sha, *, saved_donor_proof=None, retime_neighbors=False, complete_review_context=None, local_literal_proof=None, confirmation_evidence=None):
+def bind_review(root, session_id, key, parameters, proof_id, source_sha, *, saved_donor_proof=None, retime_neighbors=False, complete_review_context=None, local_literal_proof=None, confirmation_evidence=None, resynthesize_context=False):
     if not isinstance(proof_id, str) or not re.fullmatch(r'[0-9a-f]{32}', proof_id):
         _fail('delivery_proof_invalid', 'Use the proof ID issued by the worker.')
     evidence = {'proof_id':proof_id, 'source_sha256':source_sha, 'nonce':uuid.uuid4().hex,
                 'operation':'replace', 'retime_neighbors':retime_neighbors}
+    full_sentence=(isinstance(local_literal_proof,dict) and local_literal_proof.get('reference_mode')==FULL_SENTENCE_REFERENCE_MODE)
+    if (type(resynthesize_context) is not bool or resynthesize_context!=full_sentence or
+        (full_sentence and (retime_neighbors is not True or not _valid_confirmation(confirmation_evidence)))):
+        _fail('delivery_review_invalid','Full-sentence context requires explicit authenticated resynthesis and retiming consent.')
+    if full_sentence:evidence['resynthesize_context']=True
     if type(retime_neighbors) is not bool or (retime_neighbors and saved_donor_proof is None and local_literal_proof is None):
         _fail('delivery_review_invalid','Explicit retiming consent requires an authenticated donor review.')
     if confirmation_evidence is not None:
@@ -82,12 +88,12 @@ def bind_review(root, session_id, key, parameters, proof_id, source_sha, *, save
             or set(local_literal_proof)!={'token_id','adapter_sha256','reference_mode'}
             or not re.fullmatch(r'[0-9a-f]{32}',str(local_literal_proof['token_id']))
             or not re.fullmatch(r'[0-9a-f]{64}',str(local_literal_proof['adapter_sha256']))
-            or local_literal_proof['reference_mode']!='complete_original_dry'):
+            or local_literal_proof['reference_mode'] not in ('complete_original_dry',FULL_SENTENCE_REFERENCE_MODE)):
             _fail('delivery_review_invalid','Invalid or ambiguous local literal proof; complete review required.')
         evidence['local_literal']=dict(local_literal_proof)
     if complete_review_context is not None:
         if saved_donor_proof is None and local_literal_proof is None:_fail('complete_review_invalid','Complete review requires a donor proof.')
-        evidence['complete_review']=derive_nested_review(parameters,complete_review_context)
+        evidence['complete_review']=derive_nested_review(parameters,complete_review_context,full_sentence_context=full_sentence)
     mac = flow_mac(key, delivery_payload(parameters, evidence))
     atomic_json(_state_path(root, session_id), {'review':evidence, 'mac':mac, 'issued':time.time()})
     return evidence,mac
@@ -238,27 +244,32 @@ class MixProofRegistry:
                     or not _marker_matches(recovery['marker'],pid)):
                 self._discard_duration_recovery(pid)
 
-    def register_local_literal(self,proof_id,adapter_sha256):
+    def register_local_literal(self,proof_id,adapter_sha256,*,full_sentence_context=False):
         proof=self.pending.get(proof_id)
         if proof is None or time.monotonic()-proof['issued']>TTL_SECONDS or 'donor' in proof or 'local_literal' in proof:
             _fail('delivery_proof_stale','Local literal must bind one fresh unused known mix proof.')
         if not re.fullmatch(r'[0-9a-f]{64}',str(adapter_sha256)):
             _fail('delivery_proof_invalid','Invalid host local adapter identity.')
-        descriptor={'token_id':uuid.uuid4().hex,'adapter_sha256':adapter_sha256,'reference_mode':'complete_original_dry'}
+        descriptor={'token_id':uuid.uuid4().hex,'adapter_sha256':adapter_sha256,'reference_mode':FULL_SENTENCE_REFERENCE_MODE if full_sentence_context else 'complete_original_dry'}
         proof['local_literal']=descriptor
         return dict(descriptor)
 
-    def claim(self, parameters, source_sha, flow_registry, *, allow_saved_donor=False, allow_complete_review=False, allow_local_literal=False, allow_duration_recovery=False):
+    def claim(self, parameters, source_sha, flow_registry, *, allow_saved_donor=False, allow_complete_review=False, allow_local_literal=False, allow_duration_recovery=False, allow_full_sentence_context=False):
         p=parameters
         review=p.get('delivery_review')
         sid=(p.get('flow_evidence') or {}).get('session_id')
         mac=p.get('delivery_mac')
+        local=review.get('local_literal') if isinstance(review,dict) else None
+        full_sentence=isinstance(local,dict) and local.get('reference_mode')==FULL_SENTENCE_REFERENCE_MODE
         if (not isinstance(review,dict) or review.get('operation')!='replace'
             or type(review.get('retime_neighbors')) is not bool
             or (review.get('retime_neighbors') and 'saved_donor' not in review and 'local_literal' not in review)
             or ('saved_donor' in review and not allow_saved_donor)
             or ('complete_review' in review and (not allow_complete_review or not ('saved_donor' in review or 'local_literal' in review)))
             or ('local_literal' in review and (not allow_local_literal or 'complete_review' not in review or 'saved_donor' in review or review.get('retime_neighbors') is not True))
+            or (full_sentence and (not allow_full_sentence_context or review.get('resynthesize_context') is not True
+                or not _valid_confirmation(review.get('confirmation'))))
+            or (not full_sentence and 'resynthesize_context' in review)
             or review.get('source_sha256')!=source_sha or p.get('span_confirmed') is not True
             or p.get('alignment_source') not in ('user_corrected','asr_accepted')
             or p.get('background_bed_path') or p.get('output_asr_variants') or p.get('segment_asr_variants')):
@@ -301,7 +312,7 @@ class MixProofRegistry:
                 _fail('delivery_review_invalid','Duration recovery requires post-offer confirmation of the exact original reviewed audio slice.')
         if 'complete_review' in review:
             nested=review['complete_review']
-            if (not isinstance(nested,dict) or nested!=derive_nested_review(p,{'before':nested.get('before'),'after':nested.get('after')})):
+            if (not isinstance(nested,dict) or nested!=derive_nested_review(p,{'before':nested.get('before'),'after':nested.get('after')},full_sentence_context=full_sentence)):
                 _fail('complete_review_invalid','Signed nested descriptor differs from complete review.')
         if 'local_literal' in review:
             if proof.get('local_literal')!=review['local_literal'] or 'donor' in proof:
@@ -400,7 +411,7 @@ def short_local_context(parameters, expected):
     return {'sample_range':[ranges[0][0],ranges[-1][1]],'before':' '.join(before),'after':' '.join(after)}
 
 
-def _paired_local_readback(folder, spec, gate, original_mix, d, e, m, decoded, authorized, run):
+def _paired_local_readback(folder, spec, gate, original_mix, d, e, m, decoded, authorized, run, *, strict_identity=False):
     """Secondary exact lexical check, using fixed source coordinates.
 
     A no-op original mix is encoded with the same settings, never served or
@@ -415,7 +426,10 @@ def _paired_local_readback(folder, spec, gate, original_mix, d, e, m, decoded, a
     def local_check(tmp,name,samples,expected):
         path=tmp/(name+'.wav')
         _write_mono(path,samples[lo:hi])
+        before_hash=sha256_file(path) if strict_identity else None
         result=gate.transcriber(path)
+        if strict_identity and sha256_file(path)!=before_hash:
+            _fail('delivery_artifact_changed','Fixed crop changed during context readback.')
         observed=result.get('text','') if isinstance(result,dict) else result
         ok=isinstance(observed,str) and normalized_tokens(observed)==normalized_tokens(expected)
         report['checks'][name]={'expected':expected,'observed':observed if isinstance(observed,str) else '',
@@ -458,7 +472,7 @@ def _paired_local_readback(folder, spec, gate, original_mix, d, e, m, decoded, a
         raise
 
 
-def qualify_mp3(folder, dry_edit, mixed, proof, review_word, gate, expected, *, authorized_samples=None, local_context=None):
+def qualify_mp3(folder, dry_edit, mixed, proof, review_word, gate, expected, *, authorized_samples=None, local_context=None, context_source_report=None):
     """Encode one final MP3 and decode it once to the canonical PCM QA format."""
     MixProofRegistry.recheck(proof)
     d,e,b,m,o=map(_read_mono,(proof['paths']['dry'],dry_edit,proof['paths']['bed'],mixed,proof['paths']['original_mix']))
@@ -471,6 +485,12 @@ def qualify_mp3(folder, dry_edit, mixed, proof, review_word, gate, expected, *, 
     if (m[:lo]!=o[:lo] or m[hi:]!=o[hi:] or any(x+y!=z for x,y,z in zip(e,b,m))):
         _fail('delivery_pcm_failed','Original bed or unchanged mix samples failed.')
     folder=Path(folder)
+    full_context=context_source_report is not None
+    if full_context and (not local_context or local_context['sample_range']!=[lo,hi] or context_source_report.get('status')!='exact_source_controls'):
+        _fail('delivery_local_review_invalid','Exact authorized context and successful source controls required.')
+    if full_context and any(abs(x)>=32767 for pcm in (d,e,b,m,o) for x in pcm):
+        _fail('delivery_pcm_failed','Full-sentence context rejects PCM at either clipping rail.')
+    initial_hashes=(sha256_file(dry_edit),sha256_file(mixed)) if full_context else None
     strict_gate(gate,proof['paths']['dry'],dry_edit,expected,folder/'qualified-dry-qa.json')
     target=folder/'qualified.mp3';decoded=folder/'qualified-decoded.wav'
     proc_hash=sha256_file(mixed)
@@ -494,9 +514,16 @@ def qualify_mp3(folder, dry_edit, mixed, proof, review_word, gate, expected, *, 
             _fail('delivery_codec_failed','Decoded MP3 frame count mismatch.')
         if any(abs(x)>=32767 for x in res):
             _fail('delivery_codec_failed','Decoded MP3 clips at PCM full scale.')
+        decoded_hash=sha256_file(decoded) if full_context else None
         qa=strict_gate(gate,proof['paths']['dry'],decoded,expected,folder/'qualified-decoded-qa.json')
-        local_qa=(_paired_local_readback(folder,local_context,gate,proof['paths']['original_mix'],d,e,m,res,(lo,hi),run)
+        local_qa=(_paired_local_readback(folder,local_context,gate,proof['paths']['original_mix'],d,e,m,res,(lo,hi),run,strict_identity=full_context)
                   if local_context is not None else None)
+        full_context_qa=None
+        if full_context:
+            from .full_sentence_context import postflight_full_sentence
+            full_context_qa=postflight_full_sentence(folder,dry_edit,mixed,decoded,proof,gate,expected,local_context,context_source_report)
+            if (sha256_file(dry_edit),sha256_file(mixed))!=initial_hashes or sha256_file(decoded)!=decoded_hash:
+                _fail('delivery_artifact_changed','Context processing or decoded artifact changed during QA.')
         MixProofRegistry.recheck(proof)
         if sha256_file(target)!=target_hash or sha256_file(mixed)!=proc_hash:
             _fail('delivery_artifact_changed','Encoded or processing artifact changed during QA.')
@@ -504,6 +531,7 @@ def qualify_mp3(folder, dry_edit, mixed, proof, review_word, gate, expected, *, 
                 'processing_wav_path':str(mixed),'processing_wav_sha256':proc_hash,
                 'decoded_sha256':sha256_file(decoded),'decoded_frame_count':len(res),
                 'decoded_qa':qa,**({'local_context_qa':local_qa} if local_qa is not None else {}),
+                **({'full_context_qa':full_context_qa,'context_resynthesis':True} if full_context else {}),
                 'original_stem_sha256':proof['hashes'],
                 'unchanged_outside_interval_pcm_exact':True,'original_bed_bit_exact_in_lossless_mix':True,
                 'sample_range':[lo,hi],'lossy':True,'human_listening':'unscored',

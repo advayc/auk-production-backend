@@ -16,7 +16,7 @@ from .trimdelete import boundary_estimate, candidate_cuts, trim_delete
 from .stylefix import prosody_transplant
 from .enhance import run_voice_enhancer
 from .remix import check_bed_format, remix_aligned_bed
-from .verified_delivery import MixProofRegistry, qualify_mp3, short_local_context
+from .verified_delivery import MixProofRegistry, qualify_mp3, short_local_context, FULL_SENTENCE_REFERENCE_MODE
 
 @dataclasses.dataclass
 class Result:
@@ -36,7 +36,7 @@ class Result:
 
 class ReliabilityWorker:
  """Single-worker backend with bounded retries and isolated request artifacts."""
- def __init__(self, adapter, root, *, limits=Limits(), semantic_gate=None, runtime_profile=None, max_attempts=3, verified_delivery=False, experimental_saved_donor=False, experimental_complete_review=False, experimental_local_literal=False, local_literal_adapter=None, experimental_short_word_recovery=False, experimental_duration_recovery=False, experimental_acoustic_timing=False, acoustic_aligner=None, experimental_fit_seed_retry=False, experimental_local_readback=False):
+ def __init__(self, adapter, root, *, limits=Limits(), semantic_gate=None, runtime_profile=None, max_attempts=3, verified_delivery=False, experimental_saved_donor=False, experimental_complete_review=False, experimental_local_literal=False, local_literal_adapter=None, experimental_short_word_recovery=False, experimental_duration_recovery=False, experimental_acoustic_timing=False, acoustic_aligner=None, experimental_fit_seed_retry=False, experimental_local_readback=False, experimental_full_sentence_context=False):
   if max_attempts not in (1,2,3): raise ValueError('max_attempts must be 1-3')
   self.adapter=adapter;self.root=Path(root);self.root.mkdir(parents=True,exist_ok=True)
   self.limits=limits;self.gate=semantic_gate or SemanticQAGate();self.runtime_profile=runtime_profile or {}
@@ -77,6 +77,11 @@ class ReliabilityWorker:
    if not self.experimental_complete_review_enabled or not isinstance(local_literal_adapter,LocalLiteralAdapter):
     raise ValueError('Local literal requires complete review and explicitly configured host adapter.')
   elif local_literal_adapter is not None:raise ValueError('Local adapter cannot be configured without explicit local literal opt-in.')
+  self.experimental_full_sentence_context_enabled=(experimental_full_sentence_context is True)
+  if self.experimental_full_sentence_context_enabled and (not self.experimental_local_literal_enabled or
+      not self.experimental_local_readback_enabled or self.gate.transcriber is None or
+      self.gate.speaker_verifier is None or self.gate.speaker_threshold!=.75 or self.gate.max_text_error!=0):
+   raise ValueError('Full-sentence context requires local literal, verified local readback and strict QA.')
   self.mix_proofs=MixProofRegistry(self.root/'.mix-proofs') if self.verified_delivery_enabled else None
   self.max_attempts=max_attempts;self.lock=threading.Lock();self.deadline=None
   # Worker-owned flow registry: corrected-transcript session keys live here, inside
@@ -100,6 +105,10 @@ class ReliabilityWorker:
  def register_local_literal(self,proof_id):
   if not self.experimental_local_literal_enabled:raise EditorError('local_literal_disabled','Local literal server flag disabled.')
   return self.mix_proofs.register_local_literal(proof_id,self.local_literal_adapter.fingerprint)
+ def register_full_sentence_context(self,proof_id):
+  if not self.experimental_full_sentence_context_enabled:
+   raise EditorError('full_sentence_context_disabled','Full-sentence context server flag disabled.')
+  return self.mix_proofs.register_local_literal(proof_id,self.local_literal_adapter.fingerprint,full_sentence_context=True)
  def set_deadline(self, budget_seconds):
   if budget_seconds is None:self.deadline=None;return
   if not isinstance(budget_seconds,(int,float)) or not math.isfinite(budget_seconds) or budget_seconds<=0:
@@ -139,7 +148,7 @@ class ReliabilityWorker:
   qualified=self.verified_delivery_enabled and localized and operation=='replace'
   if ('delivery_review' in p or 'delivery_mac' in p) and not qualified:
    raise EditorError('delivery_disabled','Verified delivery is not enabled for this operation.')
-  proof=None;delivery_record=None;local_context=None
+  proof=None;delivery_record=None;local_context=None;full_sentence_context=False
   if qualified:
    if self.gate.transcriber is None or self.gate.speaker_verifier is None or self.gate.speaker_threshold!=.75 or self.gate.max_text_error!=0:
     raise EditorError('delivery_qa_unavailable','Exact transcript and .75 speaker QA required.')
@@ -151,8 +160,10 @@ class ReliabilityWorker:
    proof=self.mix_proofs.claim(p,digest,self.flow_registry,allow_saved_donor=self.experimental_saved_donor_enabled,
                                allow_complete_review=self.experimental_complete_review_enabled,
                                allow_local_literal=self.experimental_local_literal_enabled,
-                               allow_duration_recovery=self.experimental_duration_recovery_enabled)
+                               allow_duration_recovery=self.experimental_duration_recovery_enabled,
+                               allow_full_sentence_context=self.experimental_full_sentence_context_enabled)
    bed=proof['paths']['bed']
+   full_sentence_context=((proof.get('local_literal') or {}).get('reference_mode')==FULL_SENTENCE_REFERENCE_MODE)
   if bed and (not localized or operation!='replace'):
    raise EditorError('remix_scope_invalid','A supplied background bed is supported only for localized replacement on isolated dry voice.')
   if localized:
@@ -178,8 +189,10 @@ class ReliabilityWorker:
     nested=p['delivery_review'].get('complete_review')
     if nested is not None:
      from .complete_review import nested_parameters
-     review=nested_parameters(p,nested)
+     review=nested_parameters(p,nested,full_sentence_context=full_sentence_context)
     local_context=short_local_context(review,full_edited)
+    if full_sentence_context and local_context is None:
+     raise EditorError('full_sentence_context_ineligible','Exact short-word local context is required.')
   except Exception as exc:
    atomic_json(folder/'preflight_failure.json',{'reason':getattr(exc,'code',type(exc).__name__),'message':str(exc)})
    exc.request_dir=str(folder)
@@ -534,19 +547,32 @@ class ReliabilityWorker:
   record={'attempt':1,'mechanism':'experimental_saved_donor','model_calls':0,
           'artifact_paths':[],'technical_success':False,'automatic_qa_pass':False,
           'selected':False,'started_at':utc_now()}
-  selected=None;delivery=None;reason=None;technical=False
+  selected=None;delivery=None;reason=None;technical=False;context_source_report=None;full_sentence_context=False
   try:
    local=p['delivery_review'].get('local_literal')
    if local is not None:
     from .local_literal import preflight_local_reference
-    record['mechanism']='experimental_local_literal'
+    full_sentence_context=local['reference_mode']==FULL_SENTENCE_REFERENCE_MODE
+    record['mechanism']='experimental_full_sentence_context' if full_sentence_context else 'experimental_local_literal'
     if local['adapter_sha256']!=self.local_literal_adapter.fingerprint:
      raise EditorError('delivery_proof_stale','Local literal configuration changed.')
     self.mix_proofs.recheck(proof)
-    active,ref,reference_text=preflight_local_reference(full,p,proof,self.gate,ad)
+    if full_sentence_context:
+     from .full_sentence_context import preflight_full_sentence
+     if p['delivery_review'].get('resynthesize_context') is not True or p['delivery_review']['retime_neighbors'] is not True:
+      raise EditorError('delivery_review_invalid','Full-sentence context requires explicit resynthesis and retiming authorization.')
+     full_hash=sha256_file(full)
+     active,ref,reference_text,context_source_report=preflight_full_sentence(full,p,proof,self.gate,ad,local_context)
+     synthesize=self.local_literal_adapter.synthesize_full_sentence_context
+     literal=p['edited_segment_text']
+    else:
+     active,ref,reference_text=preflight_local_reference(full,p,proof,self.gate,ad)
+     synthesize=self.local_literal_adapter.synthesize
+     literal=active['edited_segment_text']
     self.mix_proofs.recheck(proof)
-    donor,generation=self.local_literal_adapter.synthesize(ref,proof['hashes']['dry'],reference_text,
-                  active['edited_segment_text'],ad,deadline=self.deadline)
+    donor,generation=synthesize(ref,proof['hashes']['dry'],reference_text,literal,ad,deadline=self.deadline)
+    if full_sentence_context and (sha256_file(full)!=full_hash or _read_mono(full)!=_read_mono(ref)):
+     raise EditorError('delivery_proof_stale','Full source changed during context generation.')
     if Path(donor).is_symlink() or Path(donor).resolve()!=(ad/'generated-donor.wav').resolve():
      raise EditorError('local_literal_ineligible','Local adapter returned unbound output.')
     record['local_generation']=generation
@@ -555,13 +581,14 @@ class ReliabilityWorker:
      raise EditorError('local_literal_ineligible','Expected exactly one bounded model call.')
     # Strict raw donor literal context BEFORE the existing exact nested splice.
     from .saved_donor import _strict_words
-    raw=self.gate.transcriber(donor);words=_strict_words(raw,len(_read_mono(donor)))
-    if [w['word'] for w in words]!=normalized_tokens(active['edited_segment_text']):
-     raise EditorError('local_literal_ineligible','Local donor did not say exact literal nested context.')
-    if sha256_file(donor)!=generation['output_sha256']:
-     raise EditorError('delivery_proof_stale','Local donor changed during literal ASR.')
+    if not full_sentence_context:
+     raw=self.gate.transcriber(donor);words=_strict_words(raw,len(_read_mono(donor)))
+     if [w['word'] for w in words]!=normalized_tokens(active['edited_segment_text']):
+      raise EditorError('local_literal_ineligible','Local donor did not say exact literal nested context.')
+     if sha256_file(donor)!=generation['output_sha256']:
+      raise EditorError('delivery_proof_stale','Local donor changed during literal ASR.')
+     record['local_raw_donor_asr']=raw
     proof['donor']={'descriptor':{'donor_id':local['token_id'],'donor_sha256':generation['output_sha256']},'path':donor}
-    record['local_raw_donor_asr']=raw
    saved=proof['donor']
    if 'duration_recovery' in proof:
     record['duration_recovery_from']=proof['duration_recovery']['failed_request_id']
@@ -574,11 +601,15 @@ class ReliabilityWorker:
    nested=p['delivery_review'].get('complete_review')
    if nested is not None:
     from .complete_review import nested_parameters
-    active=nested_parameters(p,nested)
+    active=nested_parameters(p,nested,full_sentence_context=full_sentence_context)
     if local is None:record['mechanism']='experimental_complete_review_saved_donor'
     record['complete_review']=nested
-   edit=run_saved_donor(full,donor,active,self.gate,expected,dry,
-                       retime_neighbors=p['delivery_review']['retime_neighbors'])
+   if full_sentence_context:
+    from .full_sentence_context import resynthesize_reviewed_context
+    edit=resynthesize_reviewed_context(full,donor,active,expected,local_context,context_source_report,self.gate,dry)
+   else:
+    edit=run_saved_donor(full,donor,active,self.gate,expected,dry,
+                        retime_neighbors=p['delivery_review']['retime_neighbors'])
    if sha256_file(donor)!=saved['descriptor']['donor_sha256']:
     raise EditorError('delivery_proof_stale','Registered donor changed during use.')
    if 'duration_recovery' in proof:
@@ -609,7 +640,7 @@ class ReliabilityWorker:
    technical=True;record['technical_success']=True
    delivery=qualify_mp3(ad,dry,mixed,proof,p['changed_span_words'][0],self.gate,expected,
                         authorized_samples=bounds if p['delivery_review']['retime_neighbors'] else None,
-                        local_context=local_context)
+                        local_context=local_context,context_source_report=context_source_report)
    selected=str(mixed);record['selected']=True;record['automatic_qa_pass']=True
    record['verified_delivery']=delivery
    record['artifact_paths'].append(delivery['output_path'])
@@ -618,7 +649,7 @@ class ReliabilityWorker:
    record.update(failure_reason=reason,error_detail=str(exc)[:1800])
    if 'local_literal' in p['delivery_review']:
     record['model_calls']=int((ad/'generation-started.json').is_file())
-  for f in ('qualified-dry-qa.json','qualified-decoded-qa.json','qualified-decoded.wav','qualified-local-qa.json'):
+  for f in ('qualified-dry-qa.json','qualified-decoded-qa.json','qualified-decoded.wav','qualified-local-qa.json','full-context-source-qa.json','full-context-fit.json','full-context-output-qa.json'):
    if (ad/f).is_file():record['artifact_paths'].append(str(ad/f))
   record['latency_seconds']=time.monotonic()-began
   atomic_json(ad/'attempt.json',record);atomic_json(folder/'attempts.json',[record])

@@ -8,7 +8,10 @@ def digest(p):
 
 
 def run():
-    if len(sys.argv)!=4:raise RuntimeError('Private server arguments required')
+    if len(sys.argv) not in (4,5) or (len(sys.argv)==5 and sys.argv[4]!='--full-sentence-context'):
+        raise RuntimeError('Private server arguments required')
+    full_sentence_context=len(sys.argv)==5
+    cap=84 if full_sentence_context else 48
     model,folder,expected_lock=Path(sys.argv[1]),Path(sys.argv[2]),sys.argv[3]
     lock_path=Path(__file__).with_name('local_literal_model_lock.json')
     if digest(lock_path)!=expected_lock:raise RuntimeError('Unexpected local literal lock hash')
@@ -50,12 +53,12 @@ def run():
     model=Qwen3TTSModel.from_pretrained(str(model),device_map={'':'cpu'},dtype=torch.bfloat16,attn_implementation='eager',local_files_only=True,trust_remote_code=False,use_safetensors=True)
     if digest(ref)!=req['reference_sha256']:raise RuntimeError('Reference changed before inference')
     torch.manual_seed(42)
-    with (folder/'generation-started.json').open('x') as f:json.dump({'model':lock['model'],'revision':lock['model_revision'],'code':lock['code_revision'],'seed':42,'cap':48,'sampling':'checkpoint defaults','model_calls':1},f)
+    with (folder/'generation-started.json').open('x') as f:json.dump({'model':lock['model'],'revision':lock['model_revision'],'code':lock['code_revision'],'seed':42,'cap':cap,'sampling':'checkpoint defaults','model_calls':1},f)
     with torch.inference_mode():
-        waves,sr=model.generate_voice_clone(text=req['literal_text'],language='English',ref_audio=str(ref),ref_text=req['reference_text'],x_vector_only_mode=False,non_streaming_mode=True,max_new_tokens=48)
+        waves,sr=model.generate_voice_clone(text=req['literal_text'],language='English',ref_audio=str(ref),ref_text=req['reference_text'],x_vector_only_mode=False,non_streaming_mode=True,max_new_tokens=cap)
     if len(waves)!=1 or sr!=24000:raise RuntimeError('Unexpected literal donor output')
     z=np.asarray(waves[0]);
-    if z.ndim!=1 or not 12000<=len(z)<=120000 or not np.isfinite(z).all() or np.max(np.abs(z))>=1:raise RuntimeError('Donor PCM duration/amplitude invalid')
+    if z.ndim!=1 or not 12000<=len(z)<=(168000 if full_sentence_context else 120000) or not np.isfinite(z).all() or np.max(np.abs(z))>=1:raise RuntimeError('Donor PCM duration/amplitude invalid')
     out=folder/'generated-donor.wav'
     if out.exists():raise RuntimeError('Output already exists')
     sf.write(str(out),z,sr,subtype='PCM_16')
