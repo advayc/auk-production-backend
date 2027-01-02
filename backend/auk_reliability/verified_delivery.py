@@ -3,11 +3,11 @@
 Known aligned stems only. This is not source separation or a listening approval.
 """
 from pathlib import Path
-import json, math, re, shutil, subprocess, time, uuid, wave
+import json, math, re, shutil, subprocess, tempfile, time, uuid, wave
 from .core import (EditorError, atomic_json, sha256_file, flow_mac,
                    flow_evidence_verify, normalized_tokens, FLOW_SESSION_ID)
 from .remix import check_bed_format
-from .transplant import _read_mono, SAMPLE_RATE
+from .transplant import _read_mono, _write_mono, SAMPLE_RATE
 from .complete_review import derive_nested_review
 
 TTL_SECONDS = 900
@@ -354,7 +354,111 @@ def strict_gate(gate, source, output, expected, evidence_path=None):
     return qa
 
 
-def qualify_mp3(folder, dry_edit, mixed, proof, review_word, gate, expected, *, authorized_samples=None):
+def short_local_context(parameters, expected):
+    """Derive fixed crop only for an authenticated central short-word review.
+
+    Worker calls this after verification, using signed or authenticated nested
+    parameters (never a caller-selected QA crop). Other edit shapes do not
+    become subject to this experimental check.
+    """
+    p=parameters
+    before,after=map(normalized_tokens,(p.get('segment_text',''),p.get('edited_segment_text','')))
+    if (len(before)!=5 or len(after)!=5 or
+        [i for i,(a,b) in enumerate(zip(before,after)) if a!=b]!=[2] or
+        min(len(before[2]),len(after[2]))>3):
+        return None
+    full,edited=map(normalized_tokens,(p.get('source_text',''),expected))
+    review=p.get('reviewed_span_words')
+    if not isinstance(review,dict):
+        _fail('delivery_local_review_invalid','Measured five-word review is required for local readback.')
+    ix=review.get('source_token_start');words=review.get('words')
+    def hits(tokens,needle):
+        return [i for i in range(len(tokens)-len(needle)+1) if tokens[i:i+len(needle)]==needle]
+    if (type(ix) is not int or hits(full,before)!=[ix] or hits(edited,after)!=[ix] or
+        edited!=full[:ix]+after+full[ix+5:] or not isinstance(words,list) or len(words)!=5 or
+        not all(isinstance(w,dict) and normalized_tokens(w.get('word',''))==[t] for w,t in zip(words,before))):
+        _fail('delivery_local_review_invalid','Fixed local readback must match exactly one authenticated replacement.')
+    def sample(value):
+        try:
+            if isinstance(value,bool) or not isinstance(value,(int,float,str)):
+                raise ValueError()
+            value=float(value)
+            if not math.isfinite(value) or value<0:
+                raise ValueError()
+            return round(value*SAMPLE_RATE)
+        except (TypeError,ValueError,OverflowError):
+            _fail('delivery_local_review_invalid','Invalid measured local readback timing.')
+    ranges=[tuple(sample(w.get(k)) for k in ('start','end')) for w in words]
+    selected=tuple(sample(p.get(k)) for k in ('segment_start_seconds','segment_end_seconds'))
+    changed=p.get('changed_span_words')
+    if (not all(selected[0]<=a<b<=selected[1] for a,b in ranges) or
+        any(a[1]>b[0] for a,b in zip(ranges,ranges[1:])) or
+        not isinstance(changed,list) or len(changed)!=1 or not isinstance(changed[0],dict) or
+        normalized_tokens(changed[0].get('word',''))!=[before[2]] or
+        tuple(sample(changed[0].get(k)) for k in ('start','end'))!=ranges[2]):
+        _fail('delivery_local_review_invalid','Local readback timing disagrees with authenticated changed word or selection.')
+    return {'sample_range':[ranges[0][0],ranges[-1][1]],'before':' '.join(before),'after':' '.join(after)}
+
+
+def _paired_local_readback(folder, spec, gate, original_mix, d, e, m, decoded, authorized, run):
+    """Secondary exact lexical check, using fixed source coordinates.
+
+    A no-op original mix is encoded with the same settings, never served or
+    confused with the candidate MP3. If any source control is unintelligible
+    under the recognizer, the experimental check abstains instead of guessing.
+    """
+    report={'status':'not_completed','sample_range':spec.get('sample_range'),
+            'checks':{},'human_listening':'unscored'}
+    evidence=folder/'qualified-local-qa.json'
+    def save():
+        atomic_json(evidence,report)
+    def local_check(tmp,name,samples,expected):
+        path=tmp/(name+'.wav')
+        _write_mono(path,samples[lo:hi])
+        result=gate.transcriber(path)
+        observed=result.get('text','') if isinstance(result,dict) else result
+        ok=isinstance(observed,str) and normalized_tokens(observed)==normalized_tokens(expected)
+        report['checks'][name]={'expected':expected,'observed':observed if isinstance(observed,str) else '',
+                                'exact':ok,'wav_sha256':sha256_file(path)}
+        save()
+        return ok
+    try:
+        lo,hi=spec['sample_range']
+        if (type(lo) is not int or type(hi) is not int or
+            not 0<=lo<=authorized[0]<authorized[1]<=hi<=len(d)):
+            _fail('delivery_local_review_invalid','Local readback does not cover the exact authorized edit.')
+        with tempfile.TemporaryDirectory(prefix='local-readback-',dir=folder) as directory:
+            tmp=Path(directory)
+            before,after=spec['before'],spec['after']
+            controls=[local_check(tmp,'source-dry-local',d,before),
+                      local_check(tmp,'source-mixed-local',_read_mono(original_mix),before)]
+            noop=tmp/'source-noop.mp3';noop_dec=tmp/'source-noop-decoded.wav'
+            run(['ffmpeg','-v','error','-nostdin','-xerror','-i',str(original_mix),'-map','0:a:0','-map_metadata','-1',
+                 '-ar','48000','-c:a','libmp3lame','-b:a','320k','-n',str(noop)])
+            run(['ffmpeg','-v','error','-nostdin','-xerror','-i',str(noop),'-map','0:a:0','-ac','1',
+                 '-ar','24000','-c:a','pcm_s16le','-n',str(noop_dec)])
+            no_op=_read_mono(noop_dec)
+            if len(no_op)!=len(d) or any(abs(x)>=32767 for x in no_op):
+                _fail('delivery_local_qa_unavailable','Unchanged control does not survive the codec with valid PCM.')
+            controls.append(local_check(tmp,'source-decoded-local',no_op,before))
+            if not all(controls):
+                _fail('delivery_local_qa_unavailable','Fixed local source or unchanged codec control is not independently exact.')
+            checks=[local_check(tmp,'candidate-dry-local',e,after),
+                    local_check(tmp,'candidate-mixed-local',m,after),
+                    local_check(tmp,'candidate-decoded-local',decoded,after)]
+            if not all(checks):
+                _fail('delivery_local_qa_failed','Full transcript passed but the fixed local replacement or neighbor differs.')
+        report['status']='exact_local_readback'
+        save()
+        return report
+    except Exception as exc:
+        report['status']='abstained'
+        report['reason']=getattr(exc,'code',type(exc).__name__)
+        save()
+        raise
+
+
+def qualify_mp3(folder, dry_edit, mixed, proof, review_word, gate, expected, *, authorized_samples=None, local_context=None):
     """Encode one final MP3 and decode it once to the canonical PCM QA format."""
     MixProofRegistry.recheck(proof)
     d,e,b,m,o=map(_read_mono,(proof['paths']['dry'],dry_edit,proof['paths']['bed'],mixed,proof['paths']['original_mix']))
@@ -391,13 +495,16 @@ def qualify_mp3(folder, dry_edit, mixed, proof, review_word, gate, expected, *, 
         if any(abs(x)>=32767 for x in res):
             _fail('delivery_codec_failed','Decoded MP3 clips at PCM full scale.')
         qa=strict_gate(gate,proof['paths']['dry'],decoded,expected,folder/'qualified-decoded-qa.json')
+        local_qa=(_paired_local_readback(folder,local_context,gate,proof['paths']['original_mix'],d,e,m,res,(lo,hi),run)
+                  if local_context is not None else None)
         MixProofRegistry.recheck(proof)
         if sha256_file(target)!=target_hash or sha256_file(mixed)!=proc_hash:
             _fail('delivery_artifact_changed','Encoded or processing artifact changed during QA.')
         return {'format':'mp3','output_path':str(target),'mp3_sha256':target_hash,
                 'processing_wav_path':str(mixed),'processing_wav_sha256':proc_hash,
                 'decoded_sha256':sha256_file(decoded),'decoded_frame_count':len(res),
-                'decoded_qa':qa,'original_stem_sha256':proof['hashes'],
+                'decoded_qa':qa,**({'local_context_qa':local_qa} if local_qa is not None else {}),
+                'original_stem_sha256':proof['hashes'],
                 'unchanged_outside_interval_pcm_exact':True,'original_bed_bit_exact_in_lossless_mix':True,
                 'sample_range':[lo,hi],'lossy':True,'human_listening':'unscored',
                 'sample_rate':48000,'channels':1,'bitrate_requested_kbps':320,'duration_seconds':duration}

@@ -65,3 +65,27 @@ Record original/mixed no-op controls and blind listening separately. An
 unseparated real-world music/ambient file remains unsupported and needs an
 independently validated separation workflow plus real paired stems before any
 claim. No deployment or default enablement is justified by CPU mocks.
+
+## Optional paired local readback (host-only, default OFF)
+
+For a single central short-word replacement in an authenticated five-word
+context, a full-utterance recognizer can select the expected sentence while an
+isolated fixed local readback still disagrees on the replacement or a neighbor.
+The private host can additionally construct the worker with
+`experimental_local_readback=True` and `verified_delivery=True`. The ordinary
+and saved-donor/nested verified paths derive the same fixed local sample range
+from the authenticated measured review; other edit shapes and all default paths
+remain unchanged. There is no request or notebook switch.
+
+Before judging a candidate's local crop, the exact source dry crop, original
+mix crop and the original mix encoded and decoded as an unchanged codec control
+must independently match the same original five words. Otherwise this stricter
+experiment abstains (not an assertion that the edit was wrong). The candidate
+dry, mixed and final decoded crops must then match the exact edited five words.
+Any disagreement with the local expected text withholds the candidate MP3 even
+when the existing full text/speaker gate passed. Rejected local readbacks are
+recorded in `qualified-local-qa.json`. A separate private no-op control encode
+is not a second encoding of the deliverable; temporary control and crop files
+are removed. This adds compute/latency, does not add donor generation, and never
+widens or modifies the edit. It measures recognition consistency, not an audible
+verdict or a production-quality result. No deployment/default activation.

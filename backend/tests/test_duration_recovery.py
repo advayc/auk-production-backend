@@ -43,11 +43,12 @@ class DurationRecovery(unittest.TestCase):
         self.reset_worker(True)
         self.results=[]
 
-    def reset_worker(self,enabled):
+    def reset_worker(self,enabled,*,fit_retry=False,local_readback=False,max_attempts=1):
         if hasattr(self,'worker'):self.worker.close()
         self.worker=ReliabilityWorker(self.adapter,self.root/'runs',verified_delivery=True,
                       experimental_saved_donor=True,experimental_duration_recovery=enabled,
-                      semantic_gate=SemanticQAGate(self.asr,self.speaker),max_attempts=1)
+                      semantic_gate=SemanticQAGate(self.asr,self.speaker),max_attempts=max_attempts,
+                      experimental_fit_seed_retry=fit_retry,experimental_local_readback=local_readback)
         self.session=TranscriptSession(self.dry,self.asr,self.root/'session',flow_registry=self.worker.flow_registry)
         self.session.transcribe()
     def tearDown(self):
@@ -350,5 +351,92 @@ class DurationRecovery(unittest.TestCase):
         self.assertEqual(self.results[-1].reason,'delivery_qa_failed')
         self.assertFalse(any(Path(self.results[-1].request_dir).glob('*/qualified.mp3')))
         self.assertEqual(self.adapter.calls,1)
+
+
+    def test_fit_seed_retry_uses_same_review_and_normal_word_only_mp3_gate(self):
+        self.reset_worker(False,fit_retry=True,max_attempts=2)
+        original_run=self.adapter.run
+        def run(profile,path,plan):
+            self.long=plan['seed']==42
+            return original_run(profile,path,plan)
+        with patch.object(self.adapter,'run',side_effect=run):
+            preview=self.first()
+        result=self.results[-1]
+        self.assertTrue(preview['automatic_qa_pass'],result.attempts)
+        self.assertEqual(self.adapter.calls,2)
+        self.assertEqual(result.attempts[0]['failure_reason'],'transplant_duration_mismatch')
+        self.assertTrue(result.attempts[1]['retry_after_exact_donor_fit'])
+        self.assertEqual(result.verified_delivery['sample_range'],[24000,30000])
+        self.assertTrue(result.verified_delivery['original_bed_bit_exact_in_lossless_mix'])
+        self.assertTrue(result.verified_delivery['unchanged_outside_interval_pcm_exact'])
+        self.assertTrue(result.verified_delivery['decoded_qa']['automatic_pass'])
+        self.assertEqual(export_mp3_final(result.request_dir)['mp3_sha256'],sha256_file(preview['output_path']))
+        self.assertFalse(self.worker.mix_proofs.pending)
+        with self.assertRaises(EditorError):self.worker.edit_audio(self.dry,'transcript_editor','replace',self.params_used)
+        self.assertEqual(self.adapter.calls,2)
+
+    def test_both_flags_accept_only_exact_local_seed_retry(self):
+        for fail in (False,True):
+            with self.subTest(fail=fail):
+                self.reset_worker(False,fit_retry=True,local_readback=True,max_attempts=2)
+                self.adapter.calls=0
+                original_run=self.adapter.run
+                original_asr=self.asr
+                def run(profile,path,plan):
+                    self.long=plan['seed']==42
+                    return original_run(profile,path,plan)
+                def asr(path):
+                    name=Path(path).name
+                    observed=original_asr(path)
+                    if name.startswith(('source-','candidate-')) and name.endswith('-local.wav'):
+                        observed['words']=observed['words'][1:]
+                        if name.startswith('candidate-') and not (fail and name=='candidate-decoded-local.wav'):
+                            observed['words'][2]['word']='red'
+                        observed['text']=' '.join(w['word'] for w in observed['words'])
+                    return observed
+                self.worker.gate.transcriber=asr
+                with patch.object(self.adapter,'run',side_effect=run):
+                    preview=self.first()
+                result=self.results[-1]
+                self.assertEqual(self.adapter.calls,2)
+                self.assertTrue(result.attempts[1]['retry_after_exact_donor_fit'])
+                self.assertEqual(preview['automatic_qa_pass'],not fail)
+                if fail:
+                    self.assertEqual(result.reason,'delivery_local_qa_failed')
+                    self.assertIsNone(preview['output_path'])
+                    self.assertFalse(any(Path(result.request_dir).glob('*/qualified.mp3')))
+                else:
+                    self.assertEqual(result.verified_delivery['local_context_qa']['status'],'exact_local_readback')
+                    self.assertEqual(export_mp3_final(result.request_dir)['mp3_sha256'],sha256_file(preview['output_path']))
+
+    def test_explicit_duration_recovery_offer_takes_precedence_over_fit_retry(self):
+        self.reset_worker(True,fit_retry=True,max_attempts=3)
+        offer=self.offer(self.first())
+        self.assertEqual(self.adapter.calls,1)
+        self.assertIn(offer['proof_id'],self.worker.mix_proofs.pending)
+        self.assertNotIn('retry_policy',self.results[-1].attempts[0])
+
+    def test_fit_seed_retry_rejects_mixed_decoder_qa_even_when_dry_passed(self):
+        self.reset_worker(False,fit_retry=True,max_attempts=2)
+        original_run=self.adapter.run
+        original_asr=self.asr
+        def run(profile,path,plan):
+            self.long=plan['seed']==42
+            return original_run(profile,path,plan)
+        def asr(path):
+            observed=original_asr(path)
+            if Path(path).name=='qualified-decoded.wav':
+                observed['words'][3]['word']='blue'
+                observed['text']=' '.join(w['word'] for w in observed['words'])
+            return observed
+        self.worker.gate.transcriber=asr
+        with patch.object(self.adapter,'run',side_effect=run):
+            preview=self.first()
+        result=self.results[-1]
+        self.assertFalse(preview['automatic_qa_pass'])
+        self.assertIsNone(preview['output_path'])
+        self.assertEqual(result.reason,'delivery_qa_failed')
+        self.assertFalse(any(Path(result.request_dir).glob('*/qualified.mp3')))
+        self.assertEqual(self.adapter.calls,2)
 
 if __name__=='__main__':unittest.main()

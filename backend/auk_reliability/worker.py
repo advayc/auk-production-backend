@@ -1,5 +1,6 @@
 from __future__ import annotations
 import dataclasses, os, time, uuid, threading, math, wave, fcntl
+from copy import deepcopy
 from pathlib import Path
 from .core import (Limits, EditorError, WallClockAbort, LocalAuKServer, atomic_json, atomic_bytes, sha256_file,
  scoped_limits, probe_audio, prepare_audio, validate_output, decode_response, command, utc_now, normalized_tokens)
@@ -15,7 +16,7 @@ from .trimdelete import boundary_estimate, candidate_cuts, trim_delete
 from .stylefix import prosody_transplant
 from .enhance import run_voice_enhancer
 from .remix import check_bed_format, remix_aligned_bed
-from .verified_delivery import MixProofRegistry, qualify_mp3
+from .verified_delivery import MixProofRegistry, qualify_mp3, short_local_context
 
 @dataclasses.dataclass
 class Result:
@@ -35,13 +36,22 @@ class Result:
 
 class ReliabilityWorker:
  """Single-worker backend with bounded retries and isolated request artifacts."""
- def __init__(self, adapter, root, *, limits=Limits(), semantic_gate=None, runtime_profile=None, max_attempts=3, verified_delivery=False, experimental_saved_donor=False, experimental_complete_review=False, experimental_local_literal=False, local_literal_adapter=None, experimental_short_word_recovery=False, experimental_duration_recovery=False, experimental_acoustic_timing=False, acoustic_aligner=None):
+ def __init__(self, adapter, root, *, limits=Limits(), semantic_gate=None, runtime_profile=None, max_attempts=3, verified_delivery=False, experimental_saved_donor=False, experimental_complete_review=False, experimental_local_literal=False, local_literal_adapter=None, experimental_short_word_recovery=False, experimental_duration_recovery=False, experimental_acoustic_timing=False, acoustic_aligner=None, experimental_fit_seed_retry=False, experimental_local_readback=False):
   if max_attempts not in (1,2,3): raise ValueError('max_attempts must be 1-3')
   self.adapter=adapter;self.root=Path(root);self.root.mkdir(parents=True,exist_ok=True)
   self.limits=limits;self.gate=semantic_gate or SemanticQAGate();self.runtime_profile=runtime_profile or {}
   # Donor-recovery research must not change the default production retry path.
   self.experimental_short_word_recovery_enabled=(experimental_short_word_recovery is True)
+  # Independent, off-by-default seed retry for an exact but unfit short-word
+  # donor. Neither a caller parameter nor the other recovery flags enables it.
+  self.experimental_fit_seed_retry_enabled=(experimental_fit_seed_retry is True)
+  if self.experimental_fit_seed_retry_enabled and (self.gate.transcriber is None or
+      self.gate.speaker_verifier is None or self.gate.speaker_threshold!=.75 or self.gate.max_text_error!=0):
+   raise ValueError('Fit seed retry requires strict transcript and speaker QA.')
   self.verified_delivery_enabled=(verified_delivery is True)
+  self.experimental_local_readback_enabled=(experimental_local_readback is True)
+  if self.experimental_local_readback_enabled and not self.verified_delivery_enabled:
+   raise ValueError('Local readback requires the verified delivery server flag.')
   self.experimental_acoustic_timing_enabled=(experimental_acoustic_timing is True)
   self.acoustic_aligner=acoustic_aligner
   if self.experimental_acoustic_timing_enabled:
@@ -106,7 +116,14 @@ class ReliabilityWorker:
   # other operations keep the default conservative caps. Scoped limits flow through
   # preparation, planning and output validation for this request only.
   limits=scoped_limits(self.limits, operation)
-  p=dict(p);profile=p.get('profile','base_f32')
+  p=dict(p)
+  # Only the opt-in verified local-readback route needs this detached snapshot.
+  # The same nested review data is subsequently MAC-verified and used; an
+  # adapter/host callback cannot mutate caller-owned timing after verification.
+  if (self.experimental_local_readback_enabled and self.verified_delivery_enabled and
+      mode=='transcript_editor' and operation=='replace' and p.get('segment_scope')!='whole_clip'):
+   p=deepcopy(p)
+  profile=p.get('profile','base_f32')
   if profile not in PROFILES: raise EditorError('unknown_profile','Use base_f32, base_q8 or flash_f16.')
   source=Path(input_audio).resolve();meta=probe_audio(source,limits);digest=sha256_file(source)
   start=p.get('segment_start_seconds',0) if mode=='transcript_editor' else p.get('start_seconds',0)
@@ -122,7 +139,7 @@ class ReliabilityWorker:
   qualified=self.verified_delivery_enabled and localized and operation=='replace'
   if ('delivery_review' in p or 'delivery_mac' in p) and not qualified:
    raise EditorError('delivery_disabled','Verified delivery is not enabled for this operation.')
-  proof=None;delivery_record=None
+  proof=None;delivery_record=None;local_context=None
   if qualified:
    if self.gate.transcriber is None or self.gate.speaker_verifier is None or self.gate.speaker_threshold!=.75 or self.gate.max_text_error!=0:
     raise EditorError('delivery_qa_unavailable','Exact transcript and .75 speaker QA required.')
@@ -154,6 +171,15 @@ class ReliabilityWorker:
    plan=plan_request(mode,operation,p,prep['signal']['duration_seconds'],limits)
    if sha256_file(source)!=digest:raise EditorError('source_changed','Source changed during preparation.')
    if mode=='transcript_editor':verify_alignment(prepared,p,self.gate.transcriber,flow_registry=self.flow_registry)
+   if qualified and self.experimental_local_readback_enabled:
+    # Derive once from the authenticated, detached review before any model or
+    # donor callback. Complete review has its own MAC-bound nested descriptor.
+    review=p
+    nested=p['delivery_review'].get('complete_review')
+    if nested is not None:
+     from .complete_review import nested_parameters
+     review=nested_parameters(p,nested)
+    local_context=short_local_context(review,full_edited)
   except Exception as exc:
    atomic_json(folder/'preflight_failure.json',{'reason':getattr(exc,'code',type(exc).__name__),'message':str(exc)})
    exc.request_dir=str(folder)
@@ -167,7 +193,8 @@ class ReliabilityWorker:
     raise EditorError('delivery_proof_stale','Normalized worker input differs from the verified dry stem.')
   if qualified and ('saved_donor' in p['delivery_review'] or 'local_literal' in p['delivery_review']):
    # No vendor adapter call, one immutable candidate; default path remains below.
-   return self._saved_donor(folder,rid,full,bed,p,proof,full_edited,profile,request_started)
+   return self._saved_donor(folder,rid,full,bed,p,proof,full_edited,profile,request_started,local_context=local_context)
+  fit_retry_eligible=False
   if localized:
    # Localized edits generate from the full clip (speaker context intact) and
    # transplant the changed phrase back into the verified interval. The old
@@ -180,11 +207,16 @@ class ReliabilityWorker:
    plan_full=plan_request(mode,operation,full_params,full_duration,limits)
    gen_input=full;active_plan=plan_full
    exact_donor=None
-   if self.experimental_short_word_recovery_enabled and operation=='replace':
+   if operation=='replace' and (self.experimental_short_word_recovery_enabled or self.experimental_fit_seed_retry_enabled):
     before=normalized_tokens(seg_txt); after=normalized_tokens(p['edited_segment_text'])
-    if len(before)==len(after):
-     differences=[(a,b) for a,b in zip(before,after) if a!=b]
-     if len(differences)==1 and min(map(len,differences[0]))<=3:
+    differences=[(a,b) for a,b in zip(before,after) if a!=b]
+    short_word=(len(before)==len(after) and len(differences)==1 and min(map(len,differences[0]))<=3)
+    if short_word:
+     fit_retry_eligible=self.experimental_fit_seed_retry_enabled
+     if fit_retry_eligible:
+      fit_source_sha=sha256_file(full)
+      fit_bed_sha=sha256_file(bed) if bed else None
+     if self.experimental_short_word_recovery_enabled:
       # If AuK ignores a tiny edit, retry using its verbatim donor prompt.
       # Donor generation must still pass alignment, localized splice and final QA.
       exact_donor=plan_request(mode,operation,{**full_params,'original_text':src_txt,
@@ -273,19 +305,23 @@ class ReliabilityWorker:
     record['failure_reason']='trim_no_candidate_passed'
     atomic_json(folder/'trim-delete.json',record)
   exact_donor_used=False
+  fit_retry_used=False;fit_retry_pending=None
   for number in range(1,self.max_attempts+1):
    if self.deadline is not None and time.monotonic()>=self.deadline:
     raise WallClockAbort(f'Wall-clock budget exhausted before attempt {number} of request {rid}.')
    if hasattr(self.adapter,'deadline'):self.adapter.deadline=self.deadline
    ad=folder/f'attempt-{number:02d}';ad.mkdir();began=time.monotonic()
-   # Never let an alternative prompt stick across later attempts. A speaker-only
-   # failure or transport failure is not evidence of a wrong word.
-   active_plan=dict(plan_full if localized else plan)
+   # Never let an alternative prompt stick across ordinary later attempts.
+   # The explicitly scheduled fit retry is the one exception: it keeps the
+   # exact successful-text generation plan and changes only its seed.
+   fit_retry_attempt=fit_retry_pending is not None
+   active_plan=dict(fit_retry_pending if fit_retry_attempt else (plan_full if localized else plan))
+   fit_retry_pending=None
    previous=attempts[-1] if attempts else {}
    text_failed=(reason=='transplant_generation_mismatch' or (reason=='qa_failed' and
      (previous.get('qa',{}).get('checks',{}).get('transcript',{}).get('passed') is False
        or previous.get('local_donor_final_exact_transcript') is False)))
-   if localized and number>1 and exact_donor is not None and not exact_donor_used and text_failed:
+   if localized and number>1 and exact_donor is not None and not exact_donor_used and text_failed and not fit_retry_attempt:
     active_plan=dict(exact_donor);exact_donor_used=True
    active_plan['seed']=(p.get('seed',42)+number-1)%(2**31)
    record={'attempt':number,'seed':active_plan['seed'],'model_profile':profile,'runtime_profile':self.runtime_profile,
@@ -293,6 +329,11 @@ class ReliabilityWorker:
       'artifact_paths':[],'plan':dict(plan),'generation_plan':dict(active_plan),'selected':False}
    raw=ad/'raw.wav';out=ad/'output.wav'
    try:
+    if fit_retry_attempt:record['retry_after_exact_donor_fit']=True
+    if fit_retry_used:
+     if sha256_file(full)!=fit_source_sha or (bed and sha256_file(bed)!=fit_bed_sha):
+      raise EditorError('fit_retry_input_changed','Original normalized voice or bed changed before the retry.')
+     if qualified:self.mix_proofs.recheck(proof)
     response,timing=self.adapter.run(profile,gen_input,active_plan);record['model_timing']=timing
     # Runtime evidence: keep every non-audio response field (e.g. effective option echoes,
     # rtf/wall_ms) for the attempt record; audio bytes are captured separately below.
@@ -331,6 +372,15 @@ class ReliabilityWorker:
         record['duration_recovery']=self._offer_duration_recovery(full,out,p,proof,full_edited,rid)
        except Exception as offer_exc:
         record['duration_recovery_unavailable']=getattr(offer_exc,'code',type(offer_exc).__name__)
+       raise
+      elif (fit_retry_eligible and not fit_retry_used and number<self.max_attempts and
+          exc.code=='transplant_duration_mismatch' and getattr(exc,'exact_donor_fit_rejected',False) is True):
+       # The source preflight and donor text alignment already passed; only
+       # this donor's fixed-duration fit was rejected. Spend one remaining
+       # seed on this exact generation plan, never change the approved
+       # interval. Existing acoustic and explicit host recovery take precedence.
+       fit_retry_used=True;fit_retry_pending=dict(active_plan)
+       record['retry_policy']='one_new_seed_after_exact_donor_fit_rejected'
        raise
       else:
        raise
@@ -373,22 +423,35 @@ class ReliabilityWorker:
      checks=qa.get('checks',{})
      if normalized_tokens(checks.get('transcript',{}).get('observed',''))!=normalized_tokens(full_edited) or not checks.get('speaker',{}).get('passed'):
       qa['automatic_pass']=False
+    if fit_retry_used and localized:
+     # The new seed and any later ordinary attempts may not accept a caller's
+     # output-ASR variant for the changed word or neighboring text.
+     checks=qa.get('checks',{})
+     record['fit_retry_final_exact_transcript']=(normalized_tokens(checks.get('transcript',{}).get('observed',''))==normalized_tokens(full_edited))
+     if not record['fit_retry_final_exact_transcript'] or not checks.get('speaker',{}).get('passed'):
+      qa['automatic_pass']=False
+     if sha256_file(full)!=fit_source_sha or (bed and sha256_file(bed)!=fit_bed_sha):
+      raise EditorError('fit_retry_input_changed','Original normalized voice or bed changed during the retry.')
     qa_pass=qa['automatic_pass'];record['automatic_qa_pass']=qa_pass
     if qa_pass:
      if bed:
       mixed=ad/'remixed.wav'
       record['remix']=remix_aligned_bed(full,final,bed,mixed,float(start),float(end))
       record['artifact_paths'].append(str(mixed))
+      if fit_retry_used and (record['remix']['bed_sha256']!=fit_bed_sha or sha256_file(full)!=fit_source_sha):
+       raise EditorError('fit_retry_input_changed','Original normalized voice or bed changed during remix.')
       final=mixed
      if record.get('splice',{}).get('experimental')=='independent_acoustic_timing_research_only':
       from .acoustic_timing_recovery import qualify_acoustic_preview
       record['acoustic_preview']=qualify_acoustic_preview(ad,full,final,self.gate,full_edited,limits.ffmpeg_timeout)
       record['artifact_paths'].extend([record['acoustic_preview']['path'],record['acoustic_preview']['decoded_path']])
      if qualified:
-      delivery_record=qualify_mp3(ad,ad/'spliced.wav',final,proof,p['changed_span_words'][0],self.gate,full_edited)
+      delivery_record=qualify_mp3(ad,ad/'spliced.wav',final,proof,p['changed_span_words'][0],self.gate,full_edited,
+                                  local_context=local_context)
       record['verified_delivery']=delivery_record
       record['artifact_paths'].extend([delivery_record['output_path'],str(ad/'qualified-decoded.wav'),
                                   str(ad/'qualified-dry-qa.json'),str(ad/'qualified-decoded-qa.json')])
+      if (ad/'qualified-local-qa.json').is_file():record['artifact_paths'].append(str(ad/'qualified-local-qa.json'))
      selected=str(final);record['selected']=True;reason=None
     else:
      reason='qa_unverified' if qa['unverified'] else 'qa_failed';record['failure_reason']=reason
@@ -422,14 +485,14 @@ class ReliabilityWorker:
     record['error_detail']=str(exc)[:1800]
     # Keep QA evidence even when rejected MP3 is withdrawn.
     if qualified:
-     for evidence in (ad/'qualified-dry-qa.json',ad/'qualified-decoded-qa.json',ad/'qualified-decoded.wav'):
+     for evidence in (ad/'qualified-dry-qa.json',ad/'qualified-decoded-qa.json',ad/'qualified-decoded.wav',ad/'qualified-local-qa.json'):
       if evidence.is_file():record['artifact_paths'].append(str(evidence))
     # A technically valid artifact is never lost merely because later QA failed.
     qa_pass=False;record['automatic_qa_pass']=False
    record['latency_seconds']=time.monotonic()-began;attempts.append(record)
    atomic_json(ad/'attempt.json',record)
    atomic_json(folder/'attempts.json',attempts)
-   if selected or reason not in RETRYABLE:break
+   if selected or (reason not in RETRYABLE and fit_retry_pending is None):break
    if number<self.max_attempts:
     self.adapter.stop();time.sleep(min(.25*2**(number-1),1))
   result=Result(rid,'qa_pass_review_pending' if selected else ('review_required' if technical else 'failed'),
@@ -465,7 +528,7 @@ class ReliabilityWorker:
           'actual_flank_fit_ratios':timing['flank_budget']['actual_flank_fit_ratios'],
           'requires_fresh_explicit_retime_review':True}
 
- def _saved_donor(self,folder,rid,full,bed,p,proof,expected,profile,began):
+ def _saved_donor(self,folder,rid,full,bed,p,proof,expected,profile,began,*,local_context=None):
   from .saved_donor import run_saved_donor
   ad=folder/'attempt-01';ad.mkdir(mode=0o700 if 'local_literal' in p['delivery_review'] else 0o777)
   record={'attempt':1,'mechanism':'experimental_saved_donor','model_calls':0,
@@ -545,7 +608,8 @@ class ReliabilityWorker:
    record['artifact_paths'].append(str(mixed))
    technical=True;record['technical_success']=True
    delivery=qualify_mp3(ad,dry,mixed,proof,p['changed_span_words'][0],self.gate,expected,
-                        authorized_samples=bounds if p['delivery_review']['retime_neighbors'] else None)
+                        authorized_samples=bounds if p['delivery_review']['retime_neighbors'] else None,
+                        local_context=local_context)
    selected=str(mixed);record['selected']=True;record['automatic_qa_pass']=True
    record['verified_delivery']=delivery
    record['artifact_paths'].append(delivery['output_path'])
@@ -554,7 +618,7 @@ class ReliabilityWorker:
    record.update(failure_reason=reason,error_detail=str(exc)[:1800])
    if 'local_literal' in p['delivery_review']:
     record['model_calls']=int((ad/'generation-started.json').is_file())
-  for f in ('qualified-dry-qa.json','qualified-decoded-qa.json','qualified-decoded.wav'):
+  for f in ('qualified-dry-qa.json','qualified-decoded-qa.json','qualified-decoded.wav','qualified-local-qa.json'):
    if (ad/f).is_file():record['artifact_paths'].append(str(ad/f))
   record['latency_seconds']=time.monotonic()-began
   atomic_json(ad/'attempt.json',record);atomic_json(folder/'attempts.json',[record])
