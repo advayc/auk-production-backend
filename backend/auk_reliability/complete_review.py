@@ -9,6 +9,7 @@ from .core import EditorError, normalized_tokens
 from .transplant import SAMPLE_RATE
 
 MAX_WORDS = 12
+FULL_SENTENCE_MAX_WORDS = 14
 MAX_SECONDS = 5.0
 
 
@@ -32,7 +33,7 @@ def _sample(value):
         _fail('Complete review needs valid finite measured timing within five seconds.')
 
 
-def derive_nested_review(parameters, nested_context):
+def derive_nested_review(parameters, nested_context, *, full_sentence_context=False):
     """Validate both textual contexts and derive nested support from signed words."""
     p=parameters
     if (not isinstance(nested_context,dict) or set(nested_context)!= {'before','after'}
@@ -42,10 +43,13 @@ def derive_nested_review(parameters, nested_context):
         _fail('Explicit complete ASR-accepted review and before/after nested text required.')
     full,review,edited=map(normalized_tokens,(p.get('source_text',''),p.get('segment_text',''),p.get('edited_segment_text','')))
     before,after=map(normalized_tokens,(nested_context['before'],nested_context['after']))
-    if len(full)<6 or len(full)>MAX_WORDS or review!=full or len(edited)!=len(full):
-        _fail('Explicitly reviewed complete short utterance of six to twelve words required.')
+    limit=FULL_SENTENCE_MAX_WORDS if full_sentence_context else MAX_WORDS
+    if len(full)<6 or len(full)>limit or review!=full or len(edited)!=len(full):
+        _fail(f'Explicitly reviewed complete short utterance of six to {limit} words required.')
     if len(before)!=5 or len(after)!=5 or [i for i,(a,b) in enumerate(zip(before,after)) if a!=b]!=[2]:
         _fail('Exactly one central replacement with two unchanged context words per side required.')
+    if full_sentence_context and (min(len(before[2]),len(after[2]))>3 or after[2] in full):
+        _fail('Full-sentence context requires one short replacement absent from the original reference.')
     hits=_hits(full,before);edit_hits=_hits(edited,after)
     if len(hits)!=1 or edit_hits!=hits:
         _fail('Nested source and edited contexts must each be unique at the same occurrence.')
@@ -74,7 +78,7 @@ def derive_nested_review(parameters, nested_context):
             'reviewed_samples':[sl,sh]}
 
 
-def nested_parameters(parameters, evidence):
+def nested_parameters(parameters, evidence, *, full_sentence_context=False):
     """Project authenticated complete context onto bounded nested edit; internal only.
 
     Call only after verifying both HMACs, exact complete crop ASR, immutable mix
@@ -82,7 +86,7 @@ def nested_parameters(parameters, evidence):
     exact measured nested source timings. Reject any descriptor disagreement.
     """
     if not isinstance(evidence,dict) or evidence!=derive_nested_review(parameters,
-                    {'before':evidence.get('before'),'after':evidence.get('after')}):
+                    {'before':evidence.get('before'),'after':evidence.get('after')},full_sentence_context=full_sentence_context):
         _fail('Nested review descriptor disagrees with authenticated complete review.')
     p=parameters;i=evidence['source_token_start'];original=p['reviewed_span_words'];words=original['words']
     selected=words[i:i+5];prior=words[i-1]['end'] if i else original['previous_word_end']
